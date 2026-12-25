@@ -1,0 +1,14 @@
+[package]
+name = "nsh-app-counter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+nsh-core = "=0.10.0"
+nsh-base = "=0.10.0"
