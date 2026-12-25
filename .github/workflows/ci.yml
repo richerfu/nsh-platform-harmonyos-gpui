@@ -35,8 +35,6 @@ jobs:
 
   ohos:
     runs-on: ubuntu-latest
-    env:
-      SDK_URL: https://repo.huaweicloud.com/openharmony/os/6.0-Release/ohos-sdk-windows_linux-public.tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,32 +42,19 @@ jobs:
           targets: aarch64-unknown-linux-ohos
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: The OpenHarmony NDK (API 20)
-        id: ndk
-        uses: actions/cache@v4
+      - uses: openharmony-rs/setup-ohos-sdk@v1.0.1
         with:
-          path: ~/ohos-sdk
-          key: ohos-ndk-6.0-release
-      - name: Download the NDK
-        if: steps.ndk.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/ohos-sdk/openharmony
-          curl -fsSL "$SDK_URL" | tar -xz -C ~/ohos-sdk --wildcards '*linux/native-linux-*.zip'
-          zip=$(find ~/ohos-sdk -name 'native-linux-*.zip' | head -1)
-          unzip -q "$zip" -d ~/ohos-sdk/openharmony
-          rm -f "$zip"
-      - name: Configure the NDK
-        run: echo "OHOS_NDK_HOME=$HOME/ohos-sdk/openharmony" >> "$GITHUB_ENV"
+          version: "6.0"
+          components: native
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: v0.10.0
       - name: Lint the device feature combinations
         run: scripts/check-ohos.sh
       - name: Check N-API declarations
         run: |
           cargo run --locked -- typedefs
           git diff --exit-code -- template/entry/src/main/cpp/types/libnsh_platform_harmonyos_gpui/Index.d.ts
-      - name: Install the NSH CLI
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.10.0 sh
-          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
       - name: Package Rust and TSX apps
         run: |
           nsh -V | grep -F '0.10.0'
