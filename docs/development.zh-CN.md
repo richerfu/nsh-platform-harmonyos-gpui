@@ -4,7 +4,7 @@
 
 ## 环境准备
 
-安装稳定版 Rust、NSH CLI 0.10、DevEco Studio、SDK、ohpm、hvigor 和 hdc。将 `OHOS_NDK_HOME` 指向 SDK 下包含 `native/` 的 `openharmony` 目录。自定义安装路径时，将 `DEVECO_STUDIO_HOME` 指向安装根目录，macOS 下为应用内的 `Contents`。以下示例使用 Bash 或 Zsh、API 26 和 ARM64。
+安装稳定版 Rust、NSH CLI 0.11.0、DevEco Studio、SDK、ohpm、hvigor 和 hdc。将 `OHOS_NDK_HOME` 指向 SDK 下包含 `native/` 的 `openharmony` 目录。自定义安装路径时，将 `DEVECO_STUDIO_HOME` 指向安装根目录，macOS 下为应用内的 `Contents`。以下示例使用 Bash 或 Zsh、API 26 和 ARM64。
 
 在平台仓库根目录执行以下命令。平台和 gpui-ohos 发布兼容版本前，请保留本地源码。
 
@@ -25,7 +25,7 @@ hdc list targets
 
 ```sh
 mkdir ../my-app
-cp examples/counter/{App.tsx,App.test.tsx,nsh.json} ../my-app/
+cp examples/counter/{App.tsx,App.test.tsx,nsh.json,tsconfig.json} ../my-app/
 cd ../my-app
 nsh run . --target harmonyos-gpui
 ```

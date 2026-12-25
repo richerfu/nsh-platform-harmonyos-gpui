@@ -20,7 +20,7 @@ checks as ArkUI with `platform.name === "harmonyos"` in TSX and
 
 ## Run an app
 
-Install Rust, NSH CLI 0.10, DevEco Studio and its SDK. Set `OHOS_NDK_HOME`
+Install Rust, NSH CLI 0.11.0, DevEco Studio and its SDK. Set `OHOS_NDK_HOME`
 to the SDK's `openharmony` directory containing `native/`. For a custom
 DevEco installation set `DEVECO_STUDIO_HOME` to its root, the `Contents`
 directory on macOS. The examples below use ARM64 and API 26.
@@ -57,8 +57,16 @@ nsh test examples/counter --target harmonyos-gpui
 nsh test examples/testing --target harmonyos-gpui --junit target/device.xml
 ```
 
-Select a device with `--device`, filter by name with `--filter` and inspect
-test steps with `--trace`. Failure screenshots go under the app's
+Select a device with `--device` and inspect steps with `--trace`.
+Repeat `--filter` to match any of several name fragments. Use `--retry N`
+for up to N additional attempts per failed test and `--bail [N]` to stop
+after N failures across files (one by default). For example, run
+
+```sh
+nsh test examples/testing --target harmonyos-gpui --filter polygon --filter ArkWeb --retry 1 --bail 2
+```
+
+Failure screenshots go under the app's
 `.nsh/harmonyos-gpui/test/artifacts/`. Run `nsh test examples/counter`
 for headless tests.
 
@@ -109,7 +117,7 @@ nsh package examples/counter-rust --target harmonyos-gpui --debug
 
 ## Following NSH
 
-This crate targets NSH 0.10 and pins gpui-ohos to `e175e52d` for GPUI Fast
+This crate targets NSH 0.11.0 and pins gpui-ohos to `e175e52d` for GPUI Fast
 0.1.23. The renderer follows `nsh-platform-gpui`. SDK discovery, packaging,
 services and device tests follow [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos).
 Neither upstream checkout is required. See [NOTICE](NOTICE) and
@@ -117,9 +125,11 @@ Neither upstream checkout is required. See [NOTICE](NOTICE) and
 
 ## Verification
 
-On the API 26 ARM64 2in1 emulator, device tests passed for the platform
-name, native video, ArkWeb and child-window screenshots. Debug HAPs built for both counters
-and speech. The speech check stopped at the microphone permission dialog.
+The [device suite](examples/testing) covers the platform name, polygon hit
+testing, scoped text queries, the layout tree, native video, ArkWeb and
+child-window screenshots on an API 26 ARM64 2in1 emulator. Debug HAPs
+built for both counters and speech. The speech check stopped at the
+microphone permission dialog.
 Recording and recognition, OpenHarmony devices, other architectures,
 production signing, release HAPs and HMS sharing, tray and trash still need
 device verification. Clipboard reads can produce `READ_PASTEBOARD` warnings

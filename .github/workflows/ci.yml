@@ -51,7 +51,7 @@ jobs:
           components: native
       - uses: native-shell/setup-nsh@v1
         with:
-          version: v0.10.0
+          version: v0.11.0
       - name: Lint the device feature combinations
         run: scripts/check-ohos.sh
       - name: Check N-API declarations
@@ -60,5 +60,5 @@ jobs:
           git diff --exit-code -- template/entry/src/main/cpp/types/libnsh_platform_harmonyos_gpui/Index.d.ts
       - name: Package Rust and TSX apps
         run: |
-          nsh -V | grep -F '0.10.0'
+          nsh -V | grep -F '0.11.0'
           scripts/check-package.sh

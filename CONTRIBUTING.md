@@ -53,7 +53,7 @@ reviewing and testing the complete result. Use the
 
 ## Checks
 
-Use stable Rust with rustfmt and Clippy, NSH CLI 0.10, and an OpenHarmony
+Use stable Rust with rustfmt and Clippy, NSH CLI 0.11.0, and an OpenHarmony
 7.0 SDK (API 26). Set `OHOS_NDK_HOME` to the SDK's `openharmony`
 directory containing `native/`. Run these checks from the repository root.
 

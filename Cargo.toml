@@ -1,6 +1,6 @@
 [package]
 name = "nsh-platform-harmonyos-gpui"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/richerfu/nsh-platform-harmonyos-gpui"
@@ -50,7 +50,7 @@ term = ["nsh-base/term"]
 zlib = ["js", "nsh-engine/zlib"]
 crypto = ["js", "nsh-engine/crypto"]
 websocket = ["nsh-core/websocket", "nsh-engine/websocket"]
-updater = ["nsh-engine/updater"]
+updater = ["nsh-core/updater", "nsh-engine/updater"]
 backend = ["js", "net", "svg", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater"]
 native-vsync = ["gpui/native-vsync"]
 api-26 = ["gpui/api-26"]
@@ -66,23 +66,23 @@ toml = "1"
 json5 = "1.3"
 quick-xml = { version = "0.42", features = ["serialize"] }
 base64 = "0.22"
-nsh-base = { version = "0.10", default-features = false, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
-nsh-core = "0.10"
-nsh-dev = { version = "0.10", features = ["server"] }
-nsh-testing = { version = "0.10", default-features = false, features = ["bundle"] }
+nsh-base = { version = "0.11", default-features = false, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
+nsh-core = "0.11"
+nsh-dev = { version = "0.11", features = ["server"] }
+nsh-testing = { version = "0.11", default-features = false, features = ["bundle"] }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
-# The Fast core at this revision is the same 0.1.23 as NSH 0.10.
+# The Fast core at this revision is the same 0.1.23 as NSH 0.11.
 gpui = { package = "gpui-ohos", git = "https://github.com/ohos-rs/gpui-ohos", rev = "e175e52de691d6aa59c88191decb8405a752755e", features = ["fast", "api-19"] }
 openharmony-ability = "=1.0.0-beta.8"
 ohos-hilog-binding = { version = "0.2.6", features = ["log"] }
-nsh-core = { version = "0.10", features = ["animation", "loader"] }
-nsh-engine = { version = "0.10", default-features = false }
-nsh-base = { version = "0.10", default-features = false }
-nsh-dev = { version = "0.10", features = ["client"], optional = true }
-nsh-testing = { version = "0.10", features = ["agent"], default-features = false, optional = true }
-nsh-extra = { version = "0.10", default-features = false, features = ["speech"], optional = true }
+nsh-core = { version = "0.11", features = ["animation", "loader"] }
+nsh-engine = { version = "0.11", default-features = false }
+nsh-base = { version = "0.11", default-features = false }
+nsh-dev = { version = "0.11", features = ["client"], optional = true }
+nsh-testing = { version = "0.11", features = ["agent"], default-features = false, optional = true }
+nsh-extra = { version = "0.11", default-features = false, features = ["speech"], optional = true }
 napi-ohos = { version = "1.2", default-features = false, features = ["napi8", "serde-json", "tokio_rt"] }
 napi-derive-ohos = "1.2"
 openharmony-ability-plugin-window = { version = "1.0.0-beta.8", optional = true }
@@ -109,7 +109,7 @@ tempfile = "3"
 ureq = "~3.5.2"
 rustc-hash = "2.1"
 log = "0.4"
-nsh-engine = { version = "0.10", default-features = false }
+nsh-engine = { version = "0.11", default-features = false }
 
 [build-dependencies]
 napi-build-ohos = "1.2"

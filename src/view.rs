@@ -211,13 +211,23 @@ impl ViewState {
         r
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// Its transform (static entries, overridden by animated ones) around
@@ -308,9 +318,20 @@ impl ViewState {
         if z != 1.0 {
             local = local.scale(z, z);
         }
-        match child.transform() {
+        let m = match child.transform() {
             Some(t) => Mat4::mul(&t, &local),
             None => local,
+        };
+        self.scale_content(m)
+    }
+
+    /// `m`, a child's transform into its coordinates, then the scale a
+    /// shared element's move draws its children at ([`Self::content_scale`]):
+    /// drawing and hit testing both go through it.
+    pub(crate) fn scale_content(&self, m: Mat4) -> Mat4 {
+        match self.content_scale() {
+            Some((k, at)) => m.then(&Mat4::new().translate(at.x.0, at.y.0).scale(k, k)),
+            None => m,
         }
     }
 }
@@ -324,6 +345,9 @@ struct Node {
     children: RefCell<Vec<NshView>>,
     /// Set on a surface's root only.
     invalidate: RefCell<Option<Invalidate>>,
+    /// Scroll views in this subtree, including this view. Nested bars
+    /// follow a parent that scrolled without walking the other children.
+    scrolls: Cell<u32>,
 }
 
 thread_local! {
@@ -378,6 +402,7 @@ impl NshView {
             parent: RefCell::new(Weak::new()),
             children: RefCell::new(Vec::new()),
             invalidate: RefCell::new(None),
+            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
         }))
     }
 
@@ -553,6 +578,7 @@ impl NshView {
             .unwrap_or(children.len());
         children.insert(at, self.clone());
         drop(children);
+        parent.track_scrolls(self.scroll_count(), true);
         parent.changed();
     }
 
@@ -562,7 +588,9 @@ impl NshView {
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
-            NshView(parent).changed();
+            let parent = NshView(parent);
+            parent.track_scrolls(self.scroll_count(), false);
+            parent.changed();
         }
     }
 
@@ -579,14 +607,17 @@ impl NshView {
             return;
         }
         let mut removed = FxHashSet::with_capacity_and_hasher(children.len(), Default::default());
+        let mut removed_scrolls = 0u32;
         for child in children {
             if child.parent_view().as_ref() == Some(self) && removed.insert(child.ptr_id()) {
+                removed_scrolls += child.scroll_count();
                 child.0.parent.replace(Weak::new());
             }
         }
         if removed.is_empty() {
             return;
         }
+        self.track_scrolls(removed_scrolls, false);
         self.0
             .children
             .borrow_mut()
@@ -597,8 +628,34 @@ impl NshView {
     /// Drops parent and child links on a detached view in $O(1)$ (used by
     /// `Mounter::clear`).
     pub(crate) fn clear_detached_links(&self) {
+        bump_a11y_epoch();
         self.0.parent.replace(Weak::new());
         self.0.children.borrow_mut().clear();
+        self.0
+            .scrolls
+            .set(u32::from(self.kind() == ViewKind::Scroll));
+    }
+
+    fn track_scrolls(&self, count: u32, attached: bool) {
+        if count == 0 {
+            return;
+        }
+        let mut cur = Some(self.0.clone());
+        while let Some(node) = cur {
+            let current = node.scrolls.get();
+            debug_assert!(attached || current >= count);
+            node.scrolls.set(if attached {
+                current + count
+            } else {
+                current.saturating_sub(count)
+            });
+            cur = node.parent.borrow().upgrade();
+        }
+    }
+
+    /// Scroll views in this subtree, including this view.
+    pub(crate) fn scroll_count(&self) -> u32 {
+        self.0.scrolls.get()
     }
 
     /// Hosts `item` at `rect` (or moves it there).

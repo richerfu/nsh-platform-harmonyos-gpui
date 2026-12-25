@@ -10,11 +10,11 @@
 | --- | --- |
 | ![在 HarmonyOS 2in1 模拟器上点击 Add one 后计数为 1](docs/screenshots/counter.jpeg) | ![在同一模拟器上点击 Tap 后计数为 1](docs/screenshots/counter-rust.jpeg) |
 
-> 目前使用 NSH 0.10 和固定提交的 `gpui-ohos`。正式发布前需要切换到兼容的 crates.io 版本。开发时请从本仓库构建 CLI。
+> 目前使用 NSH 0.11.0 和固定提交的 `gpui-ohos`。正式发布前需要切换到兼容的 crates.io 版本。开发时请从本仓库构建 CLI。
 
 ## 快速运行
 
-准备好 Rust、NSH CLI 0.10、DevEco Studio 和 HarmonyOS SDK。示例使用 API 26 和 ARM64。首次构建需要通过 Cargo 和 ohpm 下载依赖。自定义安装时，设置 `DEVECO_STUDIO_HOME` 指向 DevEco Studio 安装目录（macOS 上是应用内的 `Contents`），`OHOS_NDK_HOME` 指向包含 `native/` 的 `openharmony/` 目录。
+准备好 Rust、NSH CLI 0.11.0、DevEco Studio 和 HarmonyOS SDK。示例使用 API 26 和 ARM64。首次构建需要通过 Cargo 和 ohpm 下载依赖。自定义安装时，设置 `DEVECO_STUDIO_HOME` 指向 DevEco Studio 安装目录（macOS 上是应用内的 `Contents`），`OHOS_NDK_HOME` 指向包含 `native/` 的 `openharmony/` 目录。
 
 在仓库根目录执行以下命令。示例使用 POSIX shell，设置绝对路径的 `CARGO_TARGET_DIR` 可让各示例复用编译缓存。
 
@@ -45,7 +45,13 @@ nsh test examples/counter --target harmonyos-gpui
 nsh test examples/testing --target harmonyos-gpui --junit target/device.xml
 ```
 
-设备测试会安装测试 HAP，为每次 `open()` 新建开发会话。可以用 `--device` 选择设备，`--filter` 筛选用例，`--trace` 输出跟踪信息。失败截图保存在应用的 `.nsh/harmonyos-gpui/test/artifacts/`。在主机运行无界面计数器测试用 `nsh test examples/counter`，检查 CLI 和平台逻辑用 `cargo test --locked --all-features`。
+设备测试会安装测试 HAP，为每次 `open()` 新建开发会话。可以用 `--device` 选择设备，`--trace` 输出跟踪信息。重复传入 `--filter` 可匹配任一名称片段。`--retry N` 允许每个失败用例再试 N 次，`--bail [N]` 在多个文件中累计失败 N 次后停止，省略 N 时默认一次。
+
+```sh
+nsh test examples/testing --target harmonyos-gpui --filter polygon --filter ArkWeb --retry 1 --bail 2
+```
+
+失败截图保存在应用的 `.nsh/harmonyos-gpui/test/artifacts/`。在主机运行无界面计数器测试用 `nsh test examples/counter`，检查 CLI 和平台逻辑用 `cargo test --locked --all-features`。
 
 ## 原生能力
 
@@ -90,11 +96,11 @@ nsh package examples/counter-rust --target harmonyos-gpui --debug
 
 已有 GPUI 应用可以使用库导出的 `gpui`、`AppView`、`AppOptions::for_ability`、`AppSource` 和 `run_app`。库仅在 OHOS target 上导出这些接口。独立启动时需要在 Ability 生命周期内持有 `run_app` 返回的句柄。默认支持 Rust 根组件，TSX 可启用 `backend`，连接开发服务器还需启用 `dev`。
 
-渲染代码移植自 `nsh-platform-gpui` 0.10.0，避免在 OHOS 上引入桌面 Linux 的 X11 和 Wayland 依赖。SDK 发现、工程生成、原生服务和设备测试参考了 [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos)。为匹配 GPUI Fast 0.1.23，依赖固定在 gpui-ohos 的 `e175e52d` 提交。两个上游仓库都不需要放在本地。来源与修改说明见 [NOTICE](NOTICE)。
+渲染代码移植自 `nsh-platform-gpui` 0.11.0，避免在 OHOS 上引入桌面 Linux 的 X11 和 Wayland 依赖。SDK 发现、工程生成、原生服务和设备测试参考了 [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos)。为匹配 GPUI Fast 0.1.23，依赖固定在 gpui-ohos 的 `e175e52d` 提交。两个上游仓库都不需要放在本地。来源与修改说明见 [NOTICE](NOTICE)。
 
 ## 验证范围
 
-在 HarmonyOS API 26 ARM64 2in1 模拟器上通过了 [四项设备测试](examples/testing)，覆盖平台名、原生视频、ArkWeb 和子窗口截图。TSX 计数器、Rust 计数器与语音示例均已生成 debug HAP。语音示例已验证到系统弹出授权请求，尚未验证实际录音和识别结果。
+在 HarmonyOS API 26 ARM64 2in1 模拟器上，[设备测试](examples/testing)覆盖平台名、多边形命中、局部文本查询、布局树、原生视频、ArkWeb 和子窗口截图。TSX 计数器、Rust 计数器与语音示例均已生成 debug HAP。语音示例已验证到系统弹出授权请求，尚未验证实际录音和识别结果。
 
 OpenHarmony 设备、其他架构、真机签名、release HAP 和 HMS 分享、托盘、回收站仍需分别验证。系统剪贴板读取依赖设备权限和签名，未授权时模拟器可能输出 `READ_PASTEBOARD` 警告。
 

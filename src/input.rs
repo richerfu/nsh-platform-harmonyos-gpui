@@ -658,14 +658,41 @@ pub(crate) fn style_changed(_view: &NshView) {
     // The cursor is read when the window asks for it.
 }
 
+/// Whether `inner` is `outer` or inside it.
+fn within(inner: &NshView, outer: &NshView) -> bool {
+    let mut current = Some(inner.clone());
+    while let Some(v) = current {
+        if &v == outer {
+            return true;
+        }
+        current = v.parent_view();
+    }
+    false
+}
+
 /// `SetJsResponder` / `ClearJsResponder`. Runs while the mounter applies a
 /// batch: it must not write animations (that borrows the mounter).
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+/// `responder` is the view of the responder that took the touches.
+pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
             surface.input.js_block.set(*block);
             let mut pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
             for p in &mut pointers {
+                // A responder inside the view the press selects in (a scroll
+                // bar's thumb or track over a `TextView`, a slider in a
+                // selectable view) took the drag: it drags that control and
+                // selects no text. The grant comes from the core thread, so
+                // a selection the first moves started goes again here.
+                if let Some(item @ (Item::Text(_) | Item::Area(_))) = &p.item
+                    && responder.is_some_and(|r| within(r, item.view()))
+                {
+                    let item = item.clone();
+                    item.send(surface, PointerKind::Cancel, (p.x, p.y), 1, p.modifiers);
+                    crate::selectable_view::clear_all();
+                    crate::text::clear_selection();
+                    p.item = None;
+                }
                 // Granted on a move: the JS gesture takes over from the native
                 // press (a grant when the finger lands leaves inner presses be,
                 // as they would have won the negotiation in React Native).
@@ -1184,9 +1211,12 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 }
                 return;
             }
-            // Any press elsewhere clears a text selection.
-            crate::text::window_pressed(surface, x, y);
-            crate::selectable_view::window_pressed(surface, x, y);
+            // Any press elsewhere clears a text selection, except on a
+            // control, which may act on it.
+            if !keeps_selection(surface, x, y, key != Key::Mouse) {
+                crate::text::window_pressed(surface, x, y);
+                crate::selectable_view::window_pressed(surface, x, y);
+            }
             if mouse {
                 surface.input.last.set(Some((x, y)));
                 surface
@@ -1867,7 +1897,7 @@ fn rects_in(
     // A `clipPath` bounds the view, its hit slop and what is in it.
     let limit = match s.style.clip_path() {
         Some(clip) => {
-            let b = clip.resolve(s.frame.size).0;
+            let b = clip.bounds(s.frame.size);
             let b = mapped(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
             match b.and_then(|b| intersect(b, limit)) {
                 Some(l) => Some(l),
@@ -1966,9 +1996,21 @@ struct Hit {
 }
 
 /// The innermost view at `(x, y)` (root coordinates); hosted items are
-/// looked at only with `items`.
+/// looked at only with `items`. The root view's overlays shown past its
+/// edges ([`crate::beyond`]) come first: they are drawn over everything,
+/// and the root view's own bounds do not hold them.
 fn pick(root: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
-    pick_in(root, x, y, items)
+    let beyond = root.with_children(|children| {
+        children
+            .iter()
+            .rev()
+            .filter(|child| crate::beyond::shows_beyond(child))
+            .find_map(|child| {
+                let (cx, cy) = root.state().child_matrix(&child.state()).unproject(x, y)?;
+                pick_in(child, cx, cy, items)
+            })
+    });
+    beyond.or_else(|| pick_in(root, x, y, items))
 }
 
 fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
@@ -2032,7 +2074,8 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
         kids.iter().rev().find_map(|child| {
             let (cx, cy) = {
                 let c = child.state();
-                if c.transform().is_none() && s.child_scale() == 1.0 {
+                if c.transform().is_none() && s.child_scale() == 1.0 && s.content_scale().is_none()
+                {
                     let (ox, oy) = s.child_origin(c.frame, c.shift);
                     (x - ox, y - oy)
                 } else {
@@ -2248,12 +2291,38 @@ fn down(
         input.js_block.set(false);
     }
     let views = chain(&hit.view);
-    if !native
-        && let Some(target) = views
+    if !native {
+        // A press outside the focused field ends its editing, as on macOS,
+        // Linux, Windows and the web: a button, a row or blank space takes
+        // the keys from it, so the app's keymap (`when: "notEditing"`)
+        // hears them again. A press that starts a text selection keeps the
+        // field (Cmd/Ctrl + C copies around a chat's composer), and so does
+        // one inside the field or in a `focusable={false}` view (a
+        // completion list, a format toolbar, a field's clear button).
+        // Touch keeps the field as it did: a finger never selects text, and
+        // a tap or pan over the text around a composer leaves it editing.
+        let leaves_field = !touch
+            && !selects
+            && !views.iter().any(|view| {
+                let state = view.state();
+                state.kind == ViewKind::Input || state.props.focusable == Some(false)
+            });
+        // The field of the window pressed in: one in another of the app's
+        // windows keeps editing, as each window keeps its own on macOS.
+        if leaves_field
+            && crate::text_input::focused(surface).is_some_and(|field| {
+                crate::window::root_of(surface, &field)
+                    == crate::window::root_of(surface, &hit.view)
+            })
+        {
+            crate::text_input::blur_all(surface);
+        }
+        if let Some(target) = views
             .iter()
             .find(|view| view.state().props.focusable == Some(true))
-    {
-        crate::key_focus::focus(surface, target);
+        {
+            crate::key_focus::focus(surface, target);
+        }
     }
     // The gate follows the first pointer only, as on the other platforms.
     let first = input.pointers.borrow().is_empty();
@@ -2619,6 +2688,35 @@ fn release_pressed(surface: &Surface, p: &mut Pointer) {
 }
 
 // --- Presses ------------------------------------------------------------------------
+
+/// Whether a press at `(x, y)` (root coordinates) leaves the text selected
+/// elsewhere selected: it is on a link or a control
+/// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
+fn keeps_selection(surface: &Surface, x: f32, y: f32, touch: bool) -> bool {
+    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
+        return false;
+    };
+    if hit.item.is_some()
+        || !touch
+            && (area_press(surface, &hit.view).is_some()
+                || crate::text::selectable(&hit.view.state()))
+    {
+        return false;
+    }
+    let (lx, ly) = local(&hit.view, x, y);
+    let link = {
+        let s = hit.view.state();
+        s.text
+            .as_ref()
+            .filter(|text| !text.text.links.is_empty())
+            .and_then(|text| text.text.link_at(crate::text::char_at(&s, lx, ly)?))
+            .is_some_and(|l| has_press(l.events))
+    };
+    link || nsh_core::input::keeps_selection(chain(&hit.view).iter().map(|v| {
+        let s = v.state();
+        (s.kind, s.events, s.props.focusable)
+    }))
+}
 
 /// The press a pointer down at `(x, y)` on `target` starts: the pressable
 /// text span under it, else the innermost enabled view listening to
