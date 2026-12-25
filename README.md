@@ -7,6 +7,10 @@ with GPUI Fast and [gpui-ohos](https://github.com/ohos-rs/gpui-ohos).
 The standalone `harmonyos-gpui` target accepts TSX and Rust roots and can be
 installed alongside `harmonyos`.
 
+Select GPUI with `--target harmonyos-gpui`. Apps can use the same platform
+checks as ArkUI with `platform.name === "harmonyos"` in TSX and
+`platform_name() == "harmonyos"` in Rust.
+
 | [TSX counter](examples/counter/App.tsx) | [Rust counter](examples/counter-rust/src/lib.rs) |
 | --- | --- |
 | ![TSX counter on the HarmonyOS 2in1 emulator](docs/screenshots/counter.jpeg) | ![Rust counter on the same emulator](docs/screenshots/counter-rust.jpeg) |
@@ -113,8 +117,8 @@ Neither upstream checkout is required. See [NOTICE](NOTICE) and
 
 ## Verification
 
-On the API 26 ARM64 2in1 emulator, device tests passed for native video,
-ArkWeb and child-window screenshots. Debug HAPs built for both counters
+On the API 26 ARM64 2in1 emulator, device tests passed for the platform
+name, native video, ArkWeb and child-window screenshots. Debug HAPs built for both counters
 and speech. The speech check stopped at the microphone permission dialog.
 Recording and recognition, OpenHarmony devices, other architectures,
 production signing, release HAPs and HMS sharing, tray and trash still need

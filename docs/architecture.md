@@ -3,7 +3,9 @@
 The [platform manifest](../nsh.json) names the external target
 `harmonyos-gpui`. NSH invokes the host executable
 `nsh-platform-harmonyos-gpui`. The same package exports a Rust library
-when the target environment is `ohos`.
+when the target environment is `ohos`. In the running app, TSX
+`platform.name` and Rust `platform_name()` both return `"harmonyos"`,
+the same value as the ArkUI backend.
 
 ## From an app to a window
 

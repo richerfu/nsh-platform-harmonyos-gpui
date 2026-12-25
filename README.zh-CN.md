@@ -4,6 +4,8 @@
 
 通过 [gpui-ohos](https://github.com/ohos-rs/gpui-ohos) 在 HarmonyOS 上运行 [NSH](https://github.com/longbridge/nsh) 的 TSX 和 Rust 应用。NSH 的外部目标名是 `harmonyos-gpui`，可与 `harmonyos` 目标共存。
 
+通过 `--target harmonyos-gpui` 选择 GPUI 渲染。应用内可与 ArkUI 共用平台判断，TSX 用 `platform.name === "harmonyos"`，Rust 用 `platform_name() == "harmonyos"`。
+
 | [TSX 计数器](examples/counter/App.tsx) | [Rust 计数器](examples/counter-rust/src/lib.rs) |
 | --- | --- |
 | ![在 HarmonyOS 2in1 模拟器上点击 Add one 后计数为 1](docs/screenshots/counter.jpeg) | ![在同一模拟器上点击 Tap 后计数为 1](docs/screenshots/counter-rust.jpeg) |
@@ -84,7 +86,7 @@ nsh package examples/counter-rust --target harmonyos-gpui --debug
 
 [CLI](src/cli/mod.rs) 调用 `nsh build`，为应用生成独立的 Rust cdylib 工程。TSX 应用链接基础 UI 集与声明的 Rust nshm 模块，Rust 应用链接 NSH 生成的 `rust-app`。构建时把原生库、启动配置、应用清单、能力声明、JS 入口、拆分模块和资源打入 HAP。运行时预加载静态依赖，按需读取动态模块。开发模式从服务加载应用。
 
-[EntryAbility](template/entry/src/main/ets/entryability/EntryAbility.ets) 注册桥接插件，[Index](template/entry/src/main/ets/pages/Index.ets) 提供主窗口的 XComponent。[原生入口](template/runner/lib.rs) 保存 GPUI 的 `ApplicationHandle`，由 [OHOS 适配层](src/ohos.rs) 启动应用。NSH 根组件直接挂载到主窗口，绘制与输入由 GPUI Fast 处理。`platform.name` 为 `harmonyos-gpui`。资源从 HAP 的 `rawfile/assets` 读取，存储和缓存使用 Ability 沙箱。
+[EntryAbility](template/entry/src/main/ets/entryability/EntryAbility.ets) 注册桥接插件，[Index](template/entry/src/main/ets/pages/Index.ets) 提供主窗口的 XComponent。[原生入口](template/runner/lib.rs) 保存 GPUI 的 `ApplicationHandle`，由 [OHOS 适配层](src/ohos.rs) 启动应用。NSH 根组件直接挂载到主窗口，绘制与输入由 GPUI Fast 处理。资源从 HAP 的 `rawfile/assets` 读取，存储和缓存使用 Ability 沙箱。
 
 已有 GPUI 应用可以使用库导出的 `gpui`、`AppView`、`AppOptions::for_ability`、`AppSource` 和 `run_app`。库仅在 OHOS target 上导出这些接口。独立启动时需要在 Ability 生命周期内持有 `run_app` 返回的句柄。默认支持 Rust 根组件，TSX 可启用 `backend`，连接开发服务器还需启用 `dev`。
 
@@ -92,7 +94,7 @@ nsh package examples/counter-rust --target harmonyos-gpui --debug
 
 ## 验证范围
 
-在 HarmonyOS API 26 ARM64 2in1 模拟器上通过了 [三项设备测试](examples/testing)，覆盖原生视频、ArkWeb 和子窗口截图。TSX 计数器、Rust 计数器与语音示例均已生成 debug HAP。语音示例已验证到系统弹出授权请求，尚未验证实际录音和识别结果。
+在 HarmonyOS API 26 ARM64 2in1 模拟器上通过了 [四项设备测试](examples/testing)，覆盖平台名、原生视频、ArkWeb 和子窗口截图。TSX 计数器、Rust 计数器与语音示例均已生成 debug HAP。语音示例已验证到系统弹出授权请求，尚未验证实际录音和识别结果。
 
 OpenHarmony 设备、其他架构、真机签名、release HAP 和 HMS 分享、托盘、回收站仍需分别验证。系统剪贴板读取依赖设备权限和签名，未授权时模拟器可能输出 `READ_PASTEBOARD` 警告。
 

@@ -8,8 +8,8 @@
     reason = "OHOS TLS expansion triggers this lint even for const initializers"
 )]
 
-/// The NSH target name exposed to apps as `platform.name`.
-pub const PLATFORM: &str = "harmonyos-gpui";
+/// The platform name shared by HarmonyOS apps using GPUI or ArkUI.
+pub const PLATFORM: &str = "harmonyos";
 mod bridge;
 mod hap;
 mod services;

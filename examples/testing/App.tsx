@@ -1,4 +1,4 @@
-import { colorScheme, createAnimatedValue, mount, signal, Storage, Scroll, Text, View } from "nsh";
+import { colorScheme, createAnimatedValue, mount, platform, signal, Storage, Scroll, Text, View } from "nsh";
 import { Input, RichEditor } from "nsh/base";
 
 function App() {
@@ -14,6 +14,7 @@ function App() {
   return (
     <View style={{ flex: 1, padding: 24, paddingTop: 48, gap: 8, backgroundColor: "#ffffff" }}>
       <Text>Device test probe</Text>
+      <Text>{platform.name}</Text>
       <Text>{`Scheme: ${colorScheme()}`}</Text>
       <Input
         testID="draft"
