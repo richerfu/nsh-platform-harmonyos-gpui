@@ -4,7 +4,7 @@
 
 ## Prepare the host
 
-Use stable Rust, NSH CLI 0.10 and DevEco Studio with the SDK, ohpm,
+Use stable Rust, NSH CLI 0.11.0 and DevEco Studio with the SDK, ohpm,
 hvigor and hdc. Set `OHOS_NDK_HOME` to the SDK's `openharmony` directory
 containing `native/`. For a custom DevEco installation, set
 `DEVECO_STUDIO_HOME` to the installation root (`Contents` on macOS).
@@ -31,7 +31,7 @@ minimum TSX example into a new directory next to this repository.
 
 ```sh
 mkdir ../my-app
-cp examples/counter/{App.tsx,App.test.tsx,nsh.json} ../my-app/
+cp examples/counter/{App.tsx,App.test.tsx,nsh.json,tsconfig.json} ../my-app/
 cd ../my-app
 nsh run . --target harmonyos-gpui
 ```
