@@ -1,25 +1,40 @@
 # nsh-platform-harmonyos-gpui
 
-[English](README.md) · [开发指南](docs/development.zh-CN.md) · [嵌入指南](docs/embedding.md)
+[English](README.md)
 
-通过 [gpui-ohos](https://github.com/ohos-rs/gpui-ohos) 在 HarmonyOS 上运行 [NSH](https://github.com/longbridge/nsh) 的 TSX 和 Rust 应用。NSH 的外部目标名是 `harmonyos-gpui`，可与 `harmonyos` 目标共存。
+通过 GPUI Fast 和 [gpui-ohos](https://github.com/ohos-rs/gpui-ohos)，在 **HarmonyOS**（鸿蒙）和 **OpenHarmony** 上运行 [Native Shell](https://github.com/longbridge/nsh)（NSH）应用。
 
-通过 `--target harmonyos-gpui` 选择 GPUI 渲染。应用内可与 ArkUI 共用平台判断，TSX 用 `platform.name === "harmonyos"`，Rust 用 `platform_name() == "harmonyos"`。
+<p>
+  <img src="docs/screenshots/home.jpeg" width="19%" alt="NSH Gallery 首页">
+  <img src="docs/screenshots/stocks.jpeg" width="19%" alt="自选股行情列表">
+  <img src="docs/screenshots/stock-detail.jpeg" width="19%" alt="ORBX 一分钟 K 线图和买卖盘口">
+  <img src="docs/screenshots/ai-chat-reply.jpeg" width="19%" alt="AI 聊天示例用表格和代码解释列表虚拟化">
+  <img src="docs/screenshots/photos.jpeg" width="19%" alt="展示火箭发射缩略图的相册列表">
+</p>
 
-| [TSX 计数器](examples/counter/App.tsx) | [Rust 计数器](examples/counter-rust/src/lib.rs) |
-| --- | --- |
-| ![在 HarmonyOS 2in1 模拟器上点击 Add one 后计数为 1](docs/screenshots/counter.jpeg) | ![在同一模拟器上点击 Tap 后计数为 1](docs/screenshots/counter-rust.jpeg) |
+[NSH Gallery](https://github.com/longbridge/nsh/tree/v0.11.0/examples/gallery) 在华为 Mate 60 Pro 上的实机截图，使用 GPUI 渲染，系统为 HarmonyOS 7.0（API 26）。
 
-> 目前使用 NSH 0.11.0 和固定提交的 `gpui-ohos`。正式发布前需要切换到兼容的 crates.io 版本。开发时请从本仓库构建 CLI。
+> **社区维护的平台。** 本仓库基于 NSH 公开的平台扩展接口独立维护。相关 Issue 和 Pull Request 请提交到本仓库。
+> 如需使用 ArkUI 原生视图，请参阅 [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos)。
 
-## 快速运行
+## 使用
 
-准备好 Rust、NSH CLI 0.11.0、DevEco Studio 和 HarmonyOS SDK。示例使用 API 26 和 ARM64。首次构建需要通过 Cargo 和 ohpm 下载依赖。自定义安装时，设置 `DEVECO_STUDIO_HOME` 指向 DevEco Studio 安装目录（macOS 上是应用内的 `Contents`），`OHOS_NDK_HOME` 指向包含 `native/` 的 `openharmony/` 目录。
+通过 `--target harmonyos-gpui` 选择 GPUI 渲染，可与 ArkUI 目标 `harmonyos` 共存。
+两个后端共用平台名，TSX 用 `platform.name === "harmonyos"`，Rust 用 `platform_name() == "harmonyos"`。
+对于平台专属属性和 `platform.select`，手机、平板上的 `platform.os` 为 `"android"`，2in1 和 PC 上为 `"linux"`。
 
-在仓库根目录执行以下命令。示例使用 POSIX shell，设置绝对路径的 `CARGO_TARGET_DIR` 可让各示例复用编译缓存。
+请使用 [NSH CLI](https://nsh.dev/docs/installation) 0.11.0 和稳定版 Rust。
+在兼容的 `gpui-ohos` 正式版发布到 crates.io 之前，请从本仓库构建平台 CLI。
+
+- 编译原生库需要 OpenHarmony NDK。可使用 DevEco Studio 自带的 NDK，也可将 `OHOS_NDK_HOME` 指向 SDK 中包含 `native/` 的 `openharmony` 目录。
+- 构建和安装 HAP 需要 hvigor、ohpm 和 hdc。DevEco Studio 自带这些工具。自定义安装时，请设置 `DEVECO_STUDIO_HOME`，macOS 上指向应用内的 `Contents`。没有 hvigor 时，`package` 仍可生成工程。
+- 独立构建 OpenHarmony 应用时，将 `OHOS_BASE_SDK_HOME` 指向按 API 版本分目录的 SDK 根目录，在 `HVIGOR_HOME` 下安装 `@ohos/hvigor` 和 `@ohos/hvigor-ohos-plugin`，并准备好 Node.js 和 Java。
+
+在仓库根目录执行以下命令。示例使用 ARM64 和 API 26。首次在真机上执行 `nsh run` 前，请先按下文的「HarmonyOS 手机签名」配置调试签名。
 
 ```sh
 rustup target add aarch64-unknown-linux-ohos
+export NSH_HARMONYOS_GPUI_SOURCE="$PWD"
 export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --bin nsh-platform-harmonyos-gpui
 export PATH="$CARGO_TARGET_DIR/debug:$PATH"
@@ -28,85 +43,116 @@ nsh run examples/counter --target harmonyos-gpui
 nsh run examples/counter-rust --target harmonyos-gpui
 ```
 
-有多台设备时加上 `--device <hdc 设备 ID>`。也可以用 `cargo install --locked --path .` 安装 CLI。生成的应用会把本仓库作为 Cargo 路径依赖，请保留源码。移动仓库后可以设置 `NSH_HARMONYOS_GPUI_SOURCE` 指向新目录。
+已有 NSH 应用可以在应用目录执行 `nsh run --target harmonyos-gpui`。生成的 Cargo 工程会引用本仓库，请保留源码。
+多个应用共用绝对路径的 `CARGO_TARGET_DIR` 可以复用编译缓存。
 
-## 开发与测试
+| 选项 | 作用 |
+| --- | --- |
+| `-o, --out DIR` | 指定空目录或本工具生成的工程目录。`package` 默认写入 `.nsh/out/harmonyos-gpui/`，`run`、`dev` 和 `test` 默认共用 `.nsh/harmonyos-gpui/project/`。 |
+| `--runtime-os` | 选择 `harmonyos`（默认）或 `openharmony`。 |
+| `--api` | 最低 API 可选 `20`、`23` 或 `26`。默认使用 `26`，启用 GPUI 的 `api-26` 特性。 |
+| `--arch` | 可选 `arm64`、`armv7a` 或 `x86_64`。`package` 默认使用 `arm64`，设备命令自动检测设备 ABI。 |
+| `--device ID` | 连接多台设备时，从 `hdc list targets` 的输出中选择设备。 |
+| `--port PORT` | 设置 `dev` 服务端口，默认从 8790 开始查找空闲端口。 |
+| `--debug` / `--release` | 指定构建模式。`package` 默认使用 release，设备命令默认使用 debug。 |
+| `--native-vsync` | 使用 NativeVSync 提供帧回调。 |
+| `--no-hap` | 让 `package` 只生成原生库和工程。 |
+| `-v, --verbose` | 输出构建日志。 |
+
+## 设备测试
+
+```sh
+nsh test examples/counter --target harmonyos-gpui
+nsh test examples/testing --target harmonyos-gpui --junit target/device.xml
+nsh test examples/testing --target harmonyos-gpui --filter polygon --filter ArkWeb --retry 1 --bail 2
+```
+
+请保持设备解锁、应用位于前台。CLI 使用应用包名安装测试宿主，建议使用专用测试包名，避免覆盖已安装的应用。
+每次 `open()` 都会新建 GPUI 会话。失败截图保存在应用目录的 `.nsh/harmonyos-gpui/test/artifacts/` 下。
+
+可指定测试文件或目录。重复传入 `--filter` 时，用例名包含任意一个筛选词就会运行。
+`--retry N` 允许失败用例最多再试 N 次，`--bail [N]` 在多个文件中累计失败 N 次后停止，省略 N 时首次失败即停止。
+`--trace` 输出挂载批次。不指定目标的 `nsh test examples/counter` 在主机上运行无界面测试。
+
+## 使用 nshm 与原生服务
+
+TSX 应用可以通过 `nsh add` 安装 [nshm](https://nsh.dev/docs/nshm) 模块。生成的工程会链接 `nsh.lock` 锁定的 Rust 模块，
+启用 `nsh.json` 声明的特性，并解析应用自身 Rust crate 依赖的模块。
+Rust 应用在 [`nsh.json`](examples/counter-rust/nsh.json) 中用 `rust` 指定 crate，用 `root` 指定注册的根组件。
+
+| 示例 | 功能 |
+| --- | --- |
+| [WebView](examples/testing/WebEvaluate.tsx) | ArkWeb 执行脚本、处理 Promise 和消息。网页采集音视频时需在 `capabilities.webview.media` 声明 `camera` 或 `microphone`。 |
+| [视频](examples/testing/Video.tsx) | 播放本地资源，跳转到指定位置并监听播放进度。 |
+| [子窗口](examples/testing/Window.test.tsx) | 在桌面设备上打开子窗口，截取 PNG 并关闭窗口。 |
+| [语音识别](examples/speech/nsh.json) | 启用 `nsh-extra` 的 `speech` 特性并声明 `capabilities.speech`，将语音服务和麦克风权限加入工程。 |
+
+在支持 HMS 的设备上运行 `nsh run examples/speech --target harmonyos-gpui`。
+点击 **Start / stop dictation**，首次调用 `Speech.start()` 时会请求麦克风权限。[查看授权弹窗](docs/screenshots/speech-permission.jpeg)。
+
+网络请求遵循系统代理设置。HarmonyOS 使用原生服务提供分享、回收站、托盘和语音识别能力。
+`--runtime-os openharmony` 会选用后备实现并移除 HMS 导入。OpenHarmony 工程没有签名时，CLI 可使用 SDK 提供的调试密钥签名。
+
+## HarmonyOS 手机签名
+
+打包、签名和安装使用同一个输出目录。在仓库根目录生成工程。
+
+```sh
+project="$PWD/examples/counter/.nsh/harmonyos-gpui/project"
+nsh package examples/counter --target harmonyos-gpui --debug --no-hap --out "$project"
+```
+
+在 DevEco Studio 中打开该工程，进入 **File → Project Structure → Signing Configs**，为 [nsh.json](examples/counter/nsh.json) 中的 `id` 配置调试签名。
+再次生成工程时会保留签名配置。用以下命令构建并安装已签名的 HAP。
+
+```sh
+nsh run examples/counter --target harmonyos-gpui --out "$project"
+```
+
+HAP 位于工程的 `entry/build/default/outputs/default/` 目录。请勿将签名材料提交到 Git。
+
+## 工作原理
+
+[CLI](src/cli/mod.rs) 调用 `nsh build`，将 [Rust 启动代码](template/runner/lib.rs) 编译成 `libnsh_platform_harmonyos_gpui.so`，并生成 Stage 模型工程。
+Rust 根组件直接链接到原生库，TSX 应用从 HAP 加载应用包。
+[EntryAbility](template/entry/src/main/ets/entryability/EntryAbility.ets) 启动宿主，[入口页面](template/entry/src/main/ets/pages/Index.ets) 创建 XComponent。
+GPUI 绘制 NSH 视图树并处理输入。[NativeHost](template/entry/src/main/ets/pages/NativeHost.ets) 通过 [Rust 桥接层](src/bridge.rs) 将 ArkWeb 和视频组件挂载到所属窗口。
+
+集成细节见[架构说明](docs/architecture.md)、[嵌入指南](docs/embedding.md)和[开发指南](docs/development.zh-CN.md)。
+
+## 状态
+
+- 上方截图来自已签名的 ARM64 调试版 Gallery。行情和聊天回复均为示例数据。
+  在 NSH 0.11.0 源码根目录运行 `nsh run examples/gallery --target harmonyos-gpui` 可体验这些页面。
+  手机未能加载远程缩略图，因此相册页截图使用了随 HAP 打包的 Gallery 原始缩略图。
+- [设备测试](examples/testing)的 5 项用例均已在 API 26 ARM64 2in1 模拟器上通过，覆盖平台名、多边形命中、局部文本查询、布局树、原生视频、ArkWeb 和子窗口。
+- [TSX 计数器](docs/screenshots/counter.jpeg)和 [Rust 计数器](docs/screenshots/counter-rust.jpeg) 已在模拟器上运行。语音示例已验证到授权弹窗。实际语音识别、HMS 分享、托盘和回收站、OpenHarmony 真机、其他架构及发布签名仍待验证。
+
+## 跟进 NSH
+
+渲染实现跟随 `nsh-platform-gpui` 0.11.0。打包和系统服务参考 [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos)。
+为匹配 GPUI Fast 0.1.23，当前固定使用 [gpui-ohos 的指定提交](https://github.com/ohos-rs/gpui-ohos/commit/e175e52de691d6aa59c88191decb8405a752755e)。
+构建时无需在本地检出两个上游仓库。来源及修改说明见 [NOTICE](NOTICE)。
+
+## 开发
 
 ```sh
 nsh dev examples/counter --target harmonyos-gpui --port 8817
 ```
 
-CLI 用 `hdc rport` 把设备的端口映射到本地 NSH 开发服务。保存 TSX 文件后，点击窗口顶部的 **Update ready · Reload** 应用更新。开发日志会转发到终端。结束时按 Ctrl+C 关闭服务并清理映射。Rust 根组件需要重新编译，请使用 `nsh run`。
-
-要复用运行中的开发窗口，在另一个终端执行 `nsh test examples/counter/App.test.tsx --attach=8817`。要在设备上从头运行用例，使用独立目标。
-
-```sh
-nsh test examples/counter --target harmonyos-gpui
-nsh test examples/testing --target harmonyos-gpui --junit target/device.xml
-```
-
-设备测试会安装测试 HAP，为每次 `open()` 新建开发会话。可以用 `--device` 选择设备，`--trace` 输出跟踪信息。重复传入 `--filter` 可匹配任一名称片段。`--retry N` 允许每个失败用例再试 N 次，`--bail [N]` 在多个文件中累计失败 N 次后停止，省略 N 时默认一次。
+CLI 通过 `hdc rport` 连接设备。修改并保存 TSX 文件后，点击 **Update ready · Reload** 应用更新。
+在另一终端执行 `nsh test examples/counter/App.test.tsx --attach=8817` 可以测试当前窗口。
+按 Ctrl+C 停止服务并清理端口映射。修改 Rust 根组件后用 `nsh run` 重新编译。
 
 ```sh
-nsh test examples/testing --target harmonyos-gpui --filter polygon --filter ArkWeb --retry 1 --bail 2
+cargo test --workspace --locked --all-features
+scripts/check-ohos.sh
+cargo run --locked -- typedefs
 ```
 
-失败截图保存在应用的 `.nsh/harmonyos-gpui/test/artifacts/`。在主机运行无界面计数器测试用 `nsh test examples/counter`，检查 CLI 和平台逻辑用 `cargo test --locked --all-features`。
+## 参与贡献
 
-## 原生能力
-
-GPUI 负责 NSH 布局、绘制、输入和窗口管理。[NativeHost](template/entry/src/main/ets/pages/NativeHost.ets) 通过 [Rust 桥接层](src/bridge.rs) 在对应的 Ability 窗口挂载原生控件。生成的工程直接包含 ArkTS 服务和 N-API 类型声明。
-
-| 能力 | 接入与验证 |
-| --- | --- |
-| [WebView](examples/testing/WebEvaluate.tsx) | 使用 ArkWeb，支持脚本执行、Promise、消息和导航策略。网页访问相机或麦克风时需在 `capabilities.webview.media` 声明 `camera` 或 `microphone`。 |
-| [视频](examples/testing/Video.tsx) | 使用系统 Video 组件，支持资源加载、播放、跳转、进度与结束事件。 |
-| [窗口](examples/testing/Window.test.tsx) | 在 2in1 设备上打开和关闭子窗口，测试代理可以按窗口 ID 截取 PNG。 |
-| 平台服务 | 通过系统代理执行网络请求，支持原生分享、托盘和回收站。HarmonyOS 使用 HMS 提供相应服务，OpenHarmony 工程不导入 HMS 模块。 |
-
-### 语音识别
-
-[语音示例](examples/speech/nsh.json) 同时声明 `nsh-extra` 的 `speech` feature 和 `capabilities.speech`。CLI 从 Cargo 的依赖解析结果启用平台 `speech` feature，并将麦克风权限和用途写进 HAP。
-
-```sh
-nsh run examples/speech --target harmonyos-gpui
-```
-
-在支持 HMS 语音识别的设备上点击 **Start / stop dictation**，首次调用 `Speech.start()` 时才会请求麦克风权限。已授权的应用不会重复弹窗。[查看模拟器上的授权弹窗](docs/screenshots/speech-permission.jpeg)。
-
-## 打包与签名
-
-```sh
-nsh package examples/counter --target harmonyos-gpui --debug
-nsh package examples/counter-rust --target harmonyos-gpui --debug
-```
-
-- `package` 默认构建 release，`run`、`dev` 和 `test` 默认构建 debug。可用 `--debug` 或 `--release` 指定模式。
-- `package` 写入应用目录下的 `.nsh/out/harmonyos-gpui/`。`run`、`dev` 和 `test` 共用 `.nsh/harmonyos-gpui/project/`。指定 `--out <目录>` 可以复用同一个工程。请使用空目录或本工具生成的目录。
-- `--no-hap` 只生成包含原生库的 DevEco 工程。检测不到 DevEco 构建工具时，`package` 也会保留工程。HAP 位于工程的 `entry/build/default/outputs/default/`。
-- HarmonyOS 真机需要匹配应用 `id` 的签名。用 DevEco Studio 打开生成的工程，在 **Signing Configs** 中设置默认产品的签名。再次使用同一输出目录时会保留签名配置，其他生成文件可能被覆盖。请勿提交私钥、签名配置或生成目录。
-- `--api` 可选 `20`、`23`、`26`，默认 `26`。`--arch` 可选 `arm64`、`armv7a`、`x86_64`，需要安装相应的 Rust OHOS target。`run` 和 `dev` 会尝试读取设备 ABI。`--native-vsync` 使用 GPUI 的 NativeVSync 帧回调。
-- `--runtime-os openharmony` 生成 OpenHarmony 工程。未配置签名且 SDK 提供调试密钥时会尝试使用 SDK 工具签名。使用 `-v` 查看完整的 Cargo、ohpm 和 hvigor 输出。
-
-## 实现
-
-[CLI](src/cli/mod.rs) 调用 `nsh build`，为应用生成独立的 Rust cdylib 工程。TSX 应用链接基础 UI 集与声明的 Rust nshm 模块，Rust 应用链接 NSH 生成的 `rust-app`。构建时把原生库、启动配置、应用清单、能力声明、JS 入口、拆分模块和资源打入 HAP。运行时预加载静态依赖，按需读取动态模块。开发模式从服务加载应用。
-
-[EntryAbility](template/entry/src/main/ets/entryability/EntryAbility.ets) 注册桥接插件，[Index](template/entry/src/main/ets/pages/Index.ets) 提供主窗口的 XComponent。[原生入口](template/runner/lib.rs) 保存 GPUI 的 `ApplicationHandle`，由 [OHOS 适配层](src/ohos.rs) 启动应用。NSH 根组件直接挂载到主窗口，绘制与输入由 GPUI Fast 处理。资源从 HAP 的 `rawfile/assets` 读取，存储和缓存使用 Ability 沙箱。
-
-已有 GPUI 应用可以使用库导出的 `gpui`、`AppView`、`AppOptions::for_ability`、`AppSource` 和 `run_app`。库仅在 OHOS target 上导出这些接口。独立启动时需要在 Ability 生命周期内持有 `run_app` 返回的句柄。默认支持 Rust 根组件，TSX 可启用 `backend`，连接开发服务器还需启用 `dev`。
-
-渲染代码移植自 `nsh-platform-gpui` 0.11.0，避免在 OHOS 上引入桌面 Linux 的 X11 和 Wayland 依赖。SDK 发现、工程生成、原生服务和设备测试参考了 [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos)。为匹配 GPUI Fast 0.1.23，依赖固定在 gpui-ohos 的 `e175e52d` 提交。两个上游仓库都不需要放在本地。来源与修改说明见 [NOTICE](NOTICE)。
-
-## 验证范围
-
-在 HarmonyOS API 26 ARM64 2in1 模拟器上，[设备测试](examples/testing)覆盖平台名、多边形命中、局部文本查询、布局树、原生视频、ArkWeb 和子窗口截图。TSX 计数器、Rust 计数器与语音示例均已生成 debug HAP。语音示例已验证到系统弹出授权请求，尚未验证实际录音和识别结果。
-
-OpenHarmony 设备、其他架构、真机签名、release HAP 和 HMS 分享、托盘、回收站仍需分别验证。系统剪贴板读取依赖设备权限和签名，未授权时模拟器可能输出 `READ_PASTEBOARD` 警告。
-
-## 贡献
-
-请先阅读[贡献规范](CONTRIBUTING.md)和[架构说明](docs/architecture.md)。修改桥接函数后运行 `cargo run --locked -- typedefs`，同时提交生成的类型声明。提交标题与 PR 标题使用英文，格式为 `<area>: <Imperative sentence>`。
+检查项、提交标题和 Pull Request 规范见[贡献指南](CONTRIBUTING.md)。
 
 ## 许可
 

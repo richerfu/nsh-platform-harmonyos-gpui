@@ -1,145 +1,180 @@
 # nsh-platform-harmonyos-gpui
 
-[简体中文](README.zh-CN.md) · [Development](docs/development.md) · [Embedding](docs/embedding.md)
+[简体中文](README.zh-CN.md)
 
-Run [Native Shell](https://github.com/longbridge/nsh) apps on HarmonyOS and OpenHarmony
+Run [Native Shell](https://github.com/longbridge/nsh) (NSH) apps on **HarmonyOS** and **OpenHarmony**
 with GPUI Fast and [gpui-ohos](https://github.com/ohos-rs/gpui-ohos).
-The standalone `harmonyos-gpui` target accepts TSX and Rust roots and can be
-installed alongside `harmonyos`.
 
-Select GPUI with `--target harmonyos-gpui`. Apps can use the same platform
-checks as ArkUI with `platform.name === "harmonyos"` in TSX and
-`platform_name() == "harmonyos"` in Rust.
+<p>
+  <img src="docs/screenshots/home.jpeg" width="19%" alt="NSH Gallery home">
+  <img src="docs/screenshots/stocks.jpeg" width="19%" alt="Stocks watchlist">
+  <img src="docs/screenshots/stock-detail.jpeg" width="19%" alt="One-minute candlestick chart and order book for ORBX">
+  <img src="docs/screenshots/ai-chat-reply.jpeg" width="19%" alt="AI Chat explaining list virtualization with a table and code">
+  <img src="docs/screenshots/photos.jpeg" width="19%" alt="Photo stream with rocket launch thumbnails">
+</p>
 
-| [TSX counter](examples/counter/App.tsx) | [Rust counter](examples/counter-rust/src/lib.rs) |
-| --- | --- |
-| ![TSX counter on the HarmonyOS 2in1 emulator](docs/screenshots/counter.jpeg) | ![Rust counter on the same emulator](docs/screenshots/counter-rust.jpeg) |
+[NSH Gallery](https://github.com/longbridge/nsh/tree/v0.11.0/examples/gallery) running on a Huawei Mate 60 Pro with HarmonyOS 7.0 (API 26) and GPUI.
 
-> Build the CLI from this checkout during development. Publication is blocked
-> until a compatible gpui-ohos release is available on crates.io.
+> **Community platform.** This repository uses NSH's public platform extension points and is maintained independently.
+> Please open issues and pull requests here. For native ArkUI views, see
+> [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos).
 
-## Run an app
+## Usage
 
-Install Rust, NSH CLI 0.11.0, DevEco Studio and its SDK. Set `OHOS_NDK_HOME`
-to the SDK's `openharmony` directory containing `native/`. For a custom
-DevEco installation set `DEVECO_STUDIO_HOME` to its root, the `Contents`
-directory on macOS. The examples below use ARM64 and API 26.
+Select `--target harmonyos-gpui` to use GPUI. It can coexist with the ArkUI target `harmonyos`.
+Both report `platform.name === "harmonyos"` in TSX and `platform_name() == "harmonyos"` in Rust.
+For platform-specific props and `platform.select`, `platform.os` is `"android"` on phones and tablets
+and `"linux"` on 2in1 devices and PCs.
+
+Use [NSH CLI](https://nsh.dev/docs/installation) 0.11.0 and stable Rust. Build the platform CLI from this
+checkout while we wait for a compatible release of `gpui-ohos` on crates.io.
+
+- **Building the native library** requires the OpenHarmony NDK. Use the one in DevEco Studio or set
+  `OHOS_NDK_HOME` to the SDK's `openharmony` directory containing `native/`.
+- **Building and installing a HAP** requires hvigor, ohpm and hdc. DevEco Studio supplies these tools.
+  Set `DEVECO_STUDIO_HOME` for a custom installation (`Contents` on macOS). Without hvigor,
+  `package` can still generate the project.
+- **Building for OpenHarmony without DevEco** requires `OHOS_BASE_SDK_HOME` to point to the SDK root
+  with one directory per API. Install `@ohos/hvigor` and `@ohos/hvigor-ohos-plugin` under `HVIGOR_HOME`
+  and provide Node.js and Java.
+
+Run these commands from the repository root for ARM64 and API 26. On a phone,
+[configure signing](#signing-for-harmonyos-phones) before the first `nsh run`.
 
 ```sh
 rustup target add aarch64-unknown-linux-ohos
+export NSH_HARMONYOS_GPUI_SOURCE="$PWD"
 export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --bin nsh-platform-harmonyos-gpui
 export PATH="$CARGO_TARGET_DIR/debug:$PATH"
+hdc list targets
 nsh run examples/counter --target harmonyos-gpui
 nsh run examples/counter-rust --target harmonyos-gpui
 ```
 
-Cargo and ohpm fetch dependencies on the first build. Reuse the same
-absolute `CARGO_TARGET_DIR` across apps. If you move the checkout, point
-`NSH_HARMONYOS_GPUI_SOURCE` at its new location.
+For an existing NSH app, run `nsh run --target harmonyos-gpui` in its directory. Keep this checkout
+available to the generated Cargo runner. Sharing an absolute `CARGO_TARGET_DIR` lets apps reuse compiled
+dependencies.
 
-## Development and device tests
+| Option | Behavior |
+| --- | --- |
+| `-o, --out DIR` | Choose an empty or previously generated project directory. Defaults to `.nsh/out/harmonyos-gpui/` for `package` and `.nsh/harmonyos-gpui/project/` for `run`, `dev` and `test`. |
+| `--runtime-os` | Choose `harmonyos` (default) or `openharmony`. |
+| `--api` | Choose a minimum API of `20`, `23` or `26`. The default, `26`, enables the GPUI `api-26` feature. |
+| `--arch` | Choose `arm64`, `armv7a` or `x86_64`. `package` defaults to `arm64`. Device commands detect the device ABI. |
+| `--device ID` | Select a target from `hdc list targets` when multiple devices are connected. |
+| `--port PORT` | Set the `dev` server port. The CLI looks for a free port starting at 8790. |
+| `--debug` / `--release` | Override the default mode. `package` uses release and device commands use debug. |
+| `--native-vsync` | Use NativeVSync for frame callbacks. |
+| `--no-hap` | Stop `package` after generating the native library and project. |
+| `-v, --verbose` | Print build logs. |
+
+## Device tests
+
+```sh
+nsh test examples/counter --target harmonyos-gpui
+nsh test examples/testing --target harmonyos-gpui --junit target/device.xml
+nsh test examples/testing --target harmonyos-gpui --filter polygon --filter ArkWeb --retry 1 --bail 2
+```
+
+Keep the selected device unlocked and the app in the foreground. The CLI installs a test host under
+the app's bundle ID, so use a test ID to avoid replacing an existing app. Each `open()` starts a fresh
+GPUI session. The test agent captures failure screenshots in `.nsh/harmonyos-gpui/test/artifacts/`.
+
+Pass a test file or directory. Repeat `--filter` to match any of several test name fragments.
+`--retry N` allows N additional attempts per failed test. `--bail [N]` stops after N failures across
+files, or one if N is omitted. Use `--trace` to inspect mount batches. Run `nsh test examples/counter`
+without a target for a headless test.
+
+## Using nshm and native services
+
+Use [nshm](https://nsh.dev/docs/nshm) packages in TSX apps with `nsh add`. The runner links Rust modules
+from `nsh.lock`, honors features in `nsh.json` and resolves modules from the app's own Rust crates.
+A Rust app selects its crate with `rust` and its registered component with `root` in
+[`nsh.json`](examples/counter-rust/nsh.json).
+
+| Example | Behavior |
+| --- | --- |
+| [WebView](examples/testing/WebEvaluate.tsx) | ArkWeb runs scripts, resolves promises and exchanges messages. Declare `camera` or `microphone` in `capabilities.webview.media` for web capture. |
+| [Video](examples/testing/Video.tsx) | Play a local asset, seek and observe playback progress. |
+| [Child windows](examples/testing/Window.test.tsx) | On desktop devices, open a window, capture its PNG and close it. |
+| [Speech](examples/speech/nsh.json) | Enable the `speech` feature of `nsh-extra` and declare `capabilities.speech` to include the provider and microphone permission. |
+
+Run `nsh run examples/speech --target harmonyos-gpui` on an HMS device. Select **Start / stop dictation**
+to call `Speech.start()` and request microphone access. See the [permission dialog](docs/screenshots/speech-permission.jpeg).
+
+Network requests follow system proxy settings. HarmonyOS uses native providers for sharing, trash,
+tray items and speech recognition. `--runtime-os openharmony` selects fallback providers and omits HMS
+imports. The CLI can sign an OpenHarmony HAP with the SDK's debug keys when the project has no signature.
+
+## Signing for HarmonyOS phones
+
+Use the same output directory for packaging, signing and installation. From the repository root, run
+
+```sh
+project="$PWD/examples/counter/.nsh/harmonyos-gpui/project"
+nsh package examples/counter --target harmonyos-gpui --debug --no-hap --out "$project"
+```
+
+Open that project in DevEco Studio. Under **File → Project Structure → Signing Configs**, configure a
+debug signature for the `id` in [nsh.json](examples/counter/nsh.json). Regeneration keeps the signing
+configuration. Run the following command to build and install the signed HAP.
+
+```sh
+nsh run examples/counter --target harmonyos-gpui --out "$project"
+```
+
+Find HAPs in `entry/build/default/outputs/default/` under the project. Keep signing material out of Git.
+
+## How it works
+
+The [CLI](src/cli/mod.rs) calls `nsh build`, compiles a [Rust runner](template/runner/lib.rs) into
+`libnsh_platform_harmonyos_gpui.so` and generates a Stage project. The runner links a Rust root or
+loads a TSX bundle from the HAP. [EntryAbility](template/entry/src/main/ets/entryability/EntryAbility.ets)
+starts the host and the [entry page](template/entry/src/main/ets/pages/Index.ets) creates an XComponent.
+GPUI draws the NSH tree and handles input. [NativeHost](template/entry/src/main/ets/pages/NativeHost.ets)
+attaches ArkWeb and video to the owning window through the [Rust bridge](src/bridge.rs).
+
+See [Architecture](docs/architecture.md), [Embedding](docs/embedding.md) and the
+[development guide](docs/development.md) for integration details.
+
+## Status
+
+- The screenshots above show a signed ARM64 debug HAP. The stock quotes and chat replies are demo data.
+  To try the same screens, run `nsh run examples/gallery --target harmonyos-gpui` from an NSH 0.11.0 checkout.
+  The phone could not load the remote thumbnails, so the Photos screenshot uses the same Gallery images bundled in the HAP.
+- All five [device tests](examples/testing) passed on an API 26 ARM64 2in1 emulator. They cover platform
+  identity, polygon hit testing, scoped text queries, the layout tree, video, ArkWeb and child windows.
+- The [TSX counter](docs/screenshots/counter.jpeg) and [Rust counter](docs/screenshots/counter-rust.jpeg)
+  run on the emulator. Speech verification reached the permission dialog. Live recognition, HMS sharing,
+  tray and trash, OpenHarmony hardware, other architectures and release signing still need verification.
+
+## Following NSH
+
+The renderer follows `nsh-platform-gpui` 0.11.0. Packaging and system services follow
+[nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos).
+This checkout pins [gpui-ohos](https://github.com/ohos-rs/gpui-ohos/commit/e175e52de691d6aa59c88191decb8405a752755e)
+for GPUI Fast 0.1.23. Neither upstream checkout is required. See [NOTICE](NOTICE).
+
+## Development
 
 ```sh
 nsh dev examples/counter --target harmonyos-gpui --port 8817
 ```
 
-The CLI connects the device to the local NSH server with `hdc rport`.
-Save a TSX change and select **Update ready · Reload**. Use
-`nsh test examples/counter/App.test.tsx --attach=8817` from another terminal
-to exercise that window. Ctrl+C stops the server and removes the mapping.
-Rebuild a Rust root with `nsh run`.
-
-To install a test host and open a fresh GPUI session per `open()`, run
+The CLI uses `hdc rport` to connect the device. Save a TSX file and select **Update ready · Reload**.
+From another terminal, run `nsh test examples/counter/App.test.tsx --attach=8817` to test the live window.
+Ctrl+C stops the server and removes the mapping. Rebuild Rust roots with `nsh run`.
 
 ```sh
-nsh test examples/counter --target harmonyos-gpui
-nsh test examples/testing --target harmonyos-gpui --junit target/device.xml
+cargo test --workspace --locked --all-features
+scripts/check-ohos.sh
+cargo run --locked -- typedefs
 ```
-
-Select a device with `--device` and inspect steps with `--trace`.
-Repeat `--filter` to match any of several name fragments. Use `--retry N`
-for up to N additional attempts per failed test and `--bail [N]` to stop
-after N failures across files (one by default). For example, run
-
-```sh
-nsh test examples/testing --target harmonyos-gpui --filter polygon --filter ArkWeb --retry 1 --bail 2
-```
-
-Failure screenshots go under the app's
-`.nsh/harmonyos-gpui/test/artifacts/`. Run `nsh test examples/counter`
-for headless tests.
-
-## Native services
-
-GPUI handles layout, painting, input and windows. The [ArkTS host](template/entry/src/main/ets/pages/NativeHost.ets)
-and [Rust bridge](src/bridge.rs) attach native controls to the owning
-Ability window. The generated entry module includes its ArkTS services and
-N-API declarations.
-
-| Example | Behavior |
-| --- | --- |
-| [WebView](examples/testing/WebEvaluate.tsx) | ArkWeb scripts, promises, messages and navigation policy. Declare `camera` or `microphone` in `capabilities.webview.media` for web capture. |
-| [Video](examples/testing/Video.tsx) | Load local assets, play, seek and observe progress and completion. |
-| [Child windows](examples/testing/Window.test.tsx) | Open and close a child window on desktop devices and capture its PNG through the test agent. |
-| [Speech](examples/speech/nsh.json) | Enable the `speech` feature of `nsh-extra` and declare `capabilities.speech`. The CLI uses resolved Cargo features to include the provider and microphone permission. |
-
-Run `nsh run examples/speech --target harmonyos-gpui` on a device with HMS
-speech recognition. Select **Start / stop dictation** to request access on
-the first call to `Speech.start()`. See the [permission dialog](docs/screenshots/speech-permission.jpeg).
-
-Network requests follow system proxy settings. HarmonyOS also uses native
-providers for sharing, tray items and trash. OpenHarmony generation
-excludes HMS imports and selects fallback providers.
-
-## Package and sign
-
-```sh
-nsh package examples/counter --target harmonyos-gpui --debug
-nsh package examples/counter-rust --target harmonyos-gpui --debug
-```
-
-- `package` defaults to release. `run`, `dev` and `test` default to debug.
-  Override the mode with `--debug` or `--release`.
-- Find the DevEco project in `.nsh/out/harmonyos-gpui/` under the app.
-  Device commands share `.nsh/harmonyos-gpui/project/`. Pick an empty or
-  previously generated directory with `--out`.
-- `--no-hap` stops after generating the project and native library.
-  With DevEco tools installed, HAPs go to `entry/build/default/outputs/default/`.
-- For a physical device, open the project in DevEco Studio and configure
-  **Signing Configs** for the bundle ID. Regeneration preserves the signing
-  configuration. Keep credentials and build output out of Git.
-- Choose `--api 20`, `23` or `26` and `--arch arm64`, `armv7a` or `x86_64`.
-  Install the matching Rust target. `--native-vsync` enables NativeVSync.
-- `--runtime-os openharmony` generates an OpenHarmony project. When the SDK
-  supplies debug keys, the CLI can sign an otherwise unsigned OpenHarmony
-  HAP. Use `-v` for build logs.
-
-## Following NSH
-
-This crate targets NSH 0.11.0 and pins gpui-ohos to `e175e52d` for GPUI Fast
-0.1.23. The renderer follows `nsh-platform-gpui`. SDK discovery, packaging,
-services and device tests follow [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos).
-Neither upstream checkout is required. See [NOTICE](NOTICE) and
-[architecture](docs/architecture.md).
-
-## Verification
-
-The [device suite](examples/testing) covers the platform name, polygon hit
-testing, scoped text queries, the layout tree, native video, ArkWeb and
-child-window screenshots on an API 26 ARM64 2in1 emulator. Debug HAPs
-built for both counters and speech. The speech check stopped at the
-microphone permission dialog.
-Recording and recognition, OpenHarmony devices, other architectures,
-production signing, release HAPs and HMS sharing, tray and trash still need
-device verification. Clipboard reads can produce `READ_PASTEBOARD` warnings
-on an emulator without permission.
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for the host and device checks.
-After changing the bridge, run `cargo run --locked -- typedefs` and commit
-the generated declarations.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for checks, commit titles and pull requests.
 
 ## License
 
