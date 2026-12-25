@@ -54,7 +54,7 @@ reviewing and testing the complete result. Use the
 ## Checks
 
 Use stable Rust with rustfmt and Clippy, NSH CLI 0.10, and an OpenHarmony
-SDK with API 20 or later. Set `OHOS_NDK_HOME` to the SDK's `openharmony`
+7.0 SDK (API 26). Set `OHOS_NDK_HOME` to the SDK's `openharmony`
 directory containing `native/`. Run these checks from the repository root.
 
 ```sh
@@ -72,7 +72,10 @@ The library is compiled on OHOS. The [device checks](scripts/check-ohos.sh)
 cover Rust roots, JS, the full runtime, development, speech, API 26 and
 all features. Commit generated type changes with their N-API changes.
 The [packaging smoke test](scripts/check-package.sh) builds Rust and TSX
-projects in a temporary directory. See [CI](.github/workflows/ci.yml).
+projects in a temporary directory. [CI](.github/workflows/ci.yml) also
+packages both apps with the OpenHarmony 6.0 SDK. To reproduce that
+compatibility check, point `OHOS_NDK_HOME` at the API 20 SDK and run
+`scripts/check-package.sh 20`.
 
 For platform changes use DevEco Studio or its command-line tools, including
 ohpm, hvigor and hdc. Run the relevant examples on an emulator or device.

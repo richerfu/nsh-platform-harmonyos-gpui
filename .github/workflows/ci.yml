@@ -34,7 +34,16 @@ jobs:
         run: cargo clippy --workspace --locked --all-features --all-targets -- -D warnings
 
   ohos:
+    name: OpenHarmony ${{ matrix.sdk }} (API ${{ matrix.api }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: "7.0"
+            api: 26
+          - sdk: "6.0"
+            api: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -42,20 +51,24 @@ jobs:
           targets: aarch64-unknown-linux-ohos
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ohos-${{ matrix.sdk }}
       - uses: openharmony-rs/setup-ohos-sdk@v1.0.1
         with:
-          version: "6.0"
+          version: ${{ matrix.sdk }}
           components: native
       - uses: native-shell/setup-nsh@v1
         with:
           version: v0.10.0
       - name: Lint the device feature combinations
+        if: matrix.api == 26
         run: scripts/check-ohos.sh
       - name: Check N-API declarations
+        if: matrix.api == 26
         run: |
           cargo run --locked -- typedefs
           git diff --exit-code -- template/entry/src/main/cpp/types/libnsh_platform_harmonyos_gpui/Index.d.ts
       - name: Package Rust and TSX apps
         run: |
           nsh -V | grep -F '0.10.0'
-          scripts/check-package.sh
+          scripts/check-package.sh ${{ matrix.api }}
