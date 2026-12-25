@@ -1,0 +1,293 @@
+name: Release
+
+# Builds prebuilt CLI archives for `cargo-binstall`, attaches them to the
+# GitHub release for tag `vX.Y.Z`, and publishes `nsh-platform-harmonyos-gpui` to
+# crates.io once the release assets are uploaded.
+#
+# - Pushing a tag `vX.Y.Z` builds all 6 host targets, creates/updates the
+#   GitHub release with `.tar.gz`/`.zip` archives and checksums, then publishes
+#   to crates.io.
+# - Running by hand with `tag` builds and (unless `dry-run` is checked) releases
+#   that tag; leaving `tag` empty builds the current ref in dry-run mode.
+#
+# A version already on crates.io is skipped.
+#
+# Needs the `CARGO_REGISTRY_TOKEN` secret.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish (e.g. v0.10.0); empty builds current ref in dry-run"
+        required: false
+        type: string
+      dry-run:
+        description: "Build and verify archives without publishing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.meta.outputs.ref }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          tag="$INPUT_TAG"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ -z "$tag" ]]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+            echo "dry_run=${INPUT_DRY_RUN:-false}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Expected a vX.Y.Z tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.ref }}
+
+      - id: meta
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
+        run: |
+          version=$(python3 scripts/release-version.py)
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the crate before creating release assets
+        if: steps.meta.outputs.dry_run != 'true'
+        run: cargo publish --locked --dry-run
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            ext: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            ext: tar.gz
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            ext: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install libclang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! ldconfig -p | grep -q libclang; then
+            sudo apt-get update
+            sudo apt-get install -y clang llvm libclang-dev
+          fi
+
+      - name: Set up LLVM and stack size (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          llvm_dir=""
+          arch_sub="x64"
+          if [[ "${{ matrix.target }}" == aarch64-* ]]; then
+            arch_sub="ARM64"
+          fi
+          shopt -s nullglob
+          candidates=(
+            "/c/Program Files/LLVM/bin"
+            "/c/Program Files (x86)/LLVM/bin"
+            "/c/Program Files/Microsoft Visual Studio"/*/*/VC/Tools/Llvm/"$arch_sub"/bin
+            "/c/Program Files (x86)/Microsoft Visual Studio"/*/*/VC/Tools/Llvm/"$arch_sub"/bin
+          )
+          for dir in "${candidates[@]}"; do
+            if [[ -f "$dir/libclang.dll" ]]; then
+              llvm_dir="$dir"
+              break
+            fi
+          done
+          if [[ -z "$llvm_dir" ]]; then
+            choco install llvm -y
+            for dir in "/c/Program Files/LLVM/bin" "/c/Program Files (x86)/LLVM/bin"; do
+              if [[ -f "$dir/libclang.dll" ]]; then
+                llvm_dir="$dir"
+                break
+              fi
+            done
+          fi
+          if [[ -z "$llvm_dir" ]]; then
+            echo "::error::libclang.dll not found"
+            exit 1
+          fi
+          echo "LIBCLANG_PATH=$(cygpath -w "$llvm_dir")" >> "$GITHUB_ENV"
+          echo "RUST_MIN_STACK=268435456" >> "$GITHUB_ENV"
+
+      - name: Build CLI binary
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --locked --bin nsh-platform-harmonyos-gpui --target "${{ matrix.target }}"
+
+      - name: Package archive
+        run: |
+          ext=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          bin="target/${{ matrix.target }}/release/nsh-platform-harmonyos-gpui${ext}"
+          "$bin" --version | grep -F "${{ needs.prepare.outputs.version }}"
+          "$bin" --help > /dev/null
+
+          name="nsh-platform-harmonyos-gpui-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "$bin" LICENSE NOTICE README.md README.zh-CN.md "dist/$name/"
+          cd dist
+          if [[ "${{ matrix.ext }}" == "zip" ]]; then
+            archive="$name.zip"
+            if command -v 7z > /dev/null 2>&1; then
+              7z a -tzip "$archive" "$name" > /dev/null
+            else
+              pwsh -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$archive' -Force"
+            fi
+          else
+            archive="$name.tar.gz"
+            tar -czf "$archive" "$name"
+          fi
+          rm -rf "$name"
+          if command -v sha256sum > /dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nsh-platform-harmonyos-gpui-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nsh-platform-harmonyos-gpui-*
+          path: assets
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          cat assets/*.sha256 | sort -k2 > assets/SHA256SUMS.txt
+          ls -lh assets
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+          else
+            gh release create "$TAG" assets/* --title "$TAG" --generate-notes
+          fi
+
+  publish:
+    name: Publish crate
+    needs: [prepare, build, release]
+    if: needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libclang
+        run: |
+          if ! ldconfig -p | grep -q libclang; then
+            sudo apt-get update
+            sudo apt-get install -y clang llvm libclang-dev
+          fi
+
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          crate=nsh-platform-harmonyos-gpui
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A "nsh-platform-harmonyos-gpui release (github.com/richerfu/nsh-platform-harmonyos-gpui)" \
+            "https://crates.io/api/v1/crates/$crate/$VERSION")
+          if [[ "$status" == "200" ]]; then
+            echo "$crate $VERSION is already on crates.io, skipped"
+            exit 0
+          fi
+          if [[ "$status" != "404" ]]; then
+            echo "::error::Could not check the published version (HTTP $status)"
+            exit 1
+          fi
+          cargo publish -p "$crate" --locked
