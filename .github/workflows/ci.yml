@@ -37,6 +37,12 @@ jobs:
     name: OpenHarmony 7.0 (API 26)
     runs-on: ubuntu-latest
     steps:
+      - name: Free space for the OHOS build
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h .
+          sudo rm -rf /usr/local/lib/android/sdk
+          df -h .
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,7 +50,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ohos-7.0
+          key: ohos-7.0-${{ hashFiles('Cargo.lock', 'examples/*/Cargo.lock') }}
       - uses: openharmony-rs/setup-ohos-sdk@v1.0.1
         with:
           version: "7.0"
@@ -61,4 +67,6 @@ jobs:
       - name: Package Rust and TSX apps
         run: |
           nsh -V | grep -F '0.11.0'
+          df -h .
+          trap 'df -h .' EXIT
           scripts/check-package.sh
