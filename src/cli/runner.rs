@@ -179,7 +179,7 @@ backend = {{ package = "nsh-platform-harmonyos-gpui", {}, features = {features:?
     } else {
         let linked = nshm::resolve_tsx_crates(app, arch.triple())?;
         let mut registries = vec!["nsh_base::registry()".to_owned()];
-        manifest.push_str("nsh-base = { version = \"0.10\", default-features = false }\n");
+        manifest.push_str("nsh-base = { version = \"0.11\", default-features = false }\n");
         for (index, krate) in linked.crates.iter().enumerate() {
             let alias = format!("app_{index}");
             manifest.push_str(&krate.dependency_line(&alias));

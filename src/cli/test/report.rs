@@ -366,17 +366,16 @@ mod tests {
             ),
             &work,
         );
+        let mut failure = Failure::new("expected \"a&b\"");
+        failure.stack = Some("suite.test.tsx:10:5".into());
+        failure.screen = Some(vec!["<Button>".into()]);
         report.record(
             file,
             &TestResult::new(
                 "fails <View>",
                 Duration::from_millis(500),
                 TestStatus::Failed,
-                Some(Failure {
-                    message: "expected \"a&b\"".into(),
-                    stack: Some("suite.test.tsx:10:5".into()),
-                    screen: Some(vec!["<Button>".into()]),
-                }),
+                Some(failure),
             ),
             &work,
         );

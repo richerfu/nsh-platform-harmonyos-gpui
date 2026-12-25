@@ -10,7 +10,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use nsh_dev::{AppInfo, ClientEvent, DevServer, protocol::TestStep};
-use nsh_testing::{Host, HostOptions, HostTarget, Platform, StartHost, TestRun};
+use nsh_testing::{BailCounter, Host, HostOptions, HostTarget, Platform, StartHost, TestRun};
 use std::{
     collections::BTreeMap,
     fs,
@@ -78,7 +78,10 @@ impl Plan {
             ui_sets: sets.clone(),
             compile: nsh_testing::compiler(sets),
             work_dir: self.work.join("files"),
-            filter: options.filter.clone(),
+            filters: options.filters.clone(),
+            only_tests: None,
+            bail: options.bail.map(|count| count.get()),
+            retry: options.retry.unwrap_or_default(),
             trace: options
                 .trace
                 .then(|| Arc::new(Mutex::new(Box::new(io::stdout()) as _))),
@@ -88,15 +91,26 @@ impl Plan {
         };
         let start = Instant::now();
         let mut report = report::Report::default();
+        let failures = run.bail.map(|limit| BailCounter::new(limit, 0));
         for file in &self.files {
+            if failures.as_ref().is_some_and(BailCounter::is_reached) {
+                break;
+            }
             let _ = fs::remove_file(join_all(&self.work, ["artifacts", "last.png"]));
             if cancelled.load(Ordering::Acquire) {
                 report.error(file, "test run interrupted");
                 break;
             }
-            if let Err(error) = nsh_testing::run_file(&run, file, &mut |result| {
-                report.record(file, result, &self.work)
-            }) {
+            let mut record =
+                |result: &nsh_testing::TestResult| report.record(file, result, &self.work);
+            let outcome = match &failures {
+                Some(counter) => counter.run_file(&run, file, &mut record),
+                None => nsh_testing::run_file(&run, file, &mut record),
+            };
+            if let Err(error) = outcome {
+                if let Some(counter) = &failures {
+                    counter.record_failure();
+                }
                 report.error(file, &error);
             }
         }
@@ -486,6 +500,24 @@ fn is_test(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn device_test_options_match_nsh() {
+        let parse =
+            |args: &[&str]| Options::try_parse_from(["platform", "test"].iter().chain(args));
+        let opts = parse(&[
+            "--filter", "video", "--filter", "window", "--bail", "--retry", "2",
+        ])
+        .unwrap();
+        assert_eq!(opts.filters, ["video", "window"]);
+        assert_eq!(opts.bail.unwrap().get(), 1);
+        assert_eq!(opts.retry, Some(2));
+        assert_eq!(parse(&["--bail=3"]).unwrap().bail.unwrap().get(), 3);
+        assert!(parse(&["--bail", "0"]).is_err());
+        assert!(parse(&["--retry", "-1"]).is_err());
+    }
+
     #[test]
     fn nested_test_files_resolve_their_app_and_generated_files_are_skipped() {
         let temp = tempfile::tempdir().unwrap();

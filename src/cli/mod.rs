@@ -75,9 +75,15 @@ struct Options {
     /// Use NativeVSync instead of XComponent frame callbacks.
     #[arg(long)]
     native_vsync: bool,
-    /// Run test names containing this text.
-    #[arg(long)]
-    filter: Option<String>,
+    /// Run tests matching any of the supplied filters.
+    #[arg(long = "filter", value_name = "NAME")]
+    filters: Vec<String>,
+    /// Stop after N failures across test files (default 1).
+    #[arg(long, num_args = 0..=1, default_missing_value = "1", value_name = "N")]
+    bail: Option<std::num::NonZeroUsize>,
+    /// Retry each failed test up to N times.
+    #[arg(long, value_name = "N")]
+    retry: Option<u32>,
     /// Write the device test results as JUnit XML.
     #[arg(long)]
     junit: Option<PathBuf>,
@@ -107,8 +113,12 @@ pub(super) fn main() -> Result<()> {
     );
     ensure!(
         opts.action == Action::Test
-            || (opts.filter.is_none() && opts.junit.is_none() && !opts.trace),
-        "--filter, --junit and --trace are only valid for test"
+            || (opts.filters.is_empty()
+                && opts.bail.is_none()
+                && opts.retry.is_none()
+                && opts.junit.is_none()
+                && !opts.trace),
+        "--filter, --bail, --retry, --junit and --trace are only valid for test"
     );
     if opts.action == Action::Typedefs {
         return typedefs::generate(&opts.app);
