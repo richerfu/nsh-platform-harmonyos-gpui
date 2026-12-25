@@ -1,0 +1,25 @@
+nsh-platform-harmonyos-gpui
+Copyright 2026 richerfu
+
+The GPUI renderer in src/ is adapted from nsh-platform-gpui 0.10.0
+(https://github.com/longbridge/nsh, 292a3489fbffc1002c8f6b70df44212d704f5316).
+Copyright 2026 Longbridge <https://longbridge.com>
+The desktop platform dependencies, launch code, system settings and native
+window implementations were replaced for OpenHarmony. The embedding, input,
+layout and drawing code uses GPUI Fast through gpui-ohos.
+
+SDK discovery, OpenHarmony signing, nshm resolution, HAP loading, the device
+test runner, network and speech services, ArkTS providers, native media and
+examples are adapted from https://github.com/huacnlee/nsh-platform-harmonyos
+(b36cb2f9a8702b5251850fcc193c3c39e359af41).
+Copyright 2026 Jason Lee <huacnlee@gmail.com>
+Portions copyright 2026 Longbridge <https://longbridge.com>
+The GPUI host and device integration follow the same repository's GPUI work
+through c5b035c4aabac588a070f99e4891604d34205342. This standalone target
+builds its own GPUI runner and packages the ArkTS host in the entry module.
+
+The Stage project template and Ability integration are adapted from
+https://github.com/ohos-rs/gpui-ohos (e175e52de691d6aa59c88191decb8405a752755e).
+Copyright (c) 2025-present richerfu
+
+These sources are used under the Apache License, Version 2.0.
