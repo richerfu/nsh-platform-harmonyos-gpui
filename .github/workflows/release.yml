@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to publish (e.g. v0.10.0); empty builds current ref in dry-run"
+        description: "Tag to publish (e.g. v0.11.0); empty builds current ref in dry-run"
         required: false
         type: string
       dry-run:
