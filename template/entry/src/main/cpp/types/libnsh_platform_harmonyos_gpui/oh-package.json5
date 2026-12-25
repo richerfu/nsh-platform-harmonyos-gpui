@@ -1,0 +1,5 @@
+{
+  "name": "libnsh_platform_harmonyos_gpui.so",
+  "version": "0.10.0",
+  "types": "./Index.d.ts"
+}

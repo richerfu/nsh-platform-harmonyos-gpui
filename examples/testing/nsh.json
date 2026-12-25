@@ -1,0 +1,9 @@
+{
+  "name": "NSH device tests",
+  "id": "com.example.nsh.gpuitesting",
+  "capabilities": {
+    "network": { "hosts": ["api.test"] },
+    "windows": { "kinds": ["normal"] },
+    "webview": { "hosts": ["example.test"] }
+  }
+}

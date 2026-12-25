@@ -1,0 +1,27 @@
+import { NativeHost } from "../pages/NativeHost";
+import { LazyPlugin, NativeAbility } from "@ohos-rs/ability";
+import { AppControlPlugin } from "@ohos-rs/ability-plugin-app-control";
+import { ClipboardPlugin } from "@ohos-rs/ability-plugin-clipboard";
+import { FilesPlugin } from "@ohos-rs/ability-plugin-files";
+import { MenuPlugin } from "@ohos-rs/ability-plugin-menu";
+import { NotificationPlugin } from "@ohos-rs/ability-plugin-notification";
+import { SystemStatePlugin } from "@ohos-rs/ability-plugin-system-state";
+import { UrlPlugin } from "@ohos-rs/ability-plugin-url";
+import { WindowPlugin } from "@ohos-rs/ability-plugin-window";
+
+export default class EntryAbility extends NativeAbility {
+  public moduleName: string = "nsh_platform_harmonyos_gpui";
+  public loadMode: "async" | "sync" = "sync";
+  public defaultPage: boolean = true;
+  public bridgePlugins = [
+    new LazyPlugin(() => new NativeHost()),
+    new LazyPlugin(() => new AppControlPlugin()),
+    new LazyPlugin(() => new ClipboardPlugin()),
+    new LazyPlugin(() => new FilesPlugin()),
+    new LazyPlugin(() => new MenuPlugin()),
+    new LazyPlugin(() => new NotificationPlugin({ scheme: "gpui-notification" })),
+    new LazyPlugin(() => new SystemStatePlugin()),
+    new LazyPlugin(() => new UrlPlugin()),
+    new LazyPlugin(() => new WindowPlugin()),
+  ];
+}

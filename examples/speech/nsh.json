@@ -1,0 +1,8 @@
+{
+  "name": "NSH Speech",
+  "id": "com.example.nsh.gpuispeech",
+  "dependencies": {
+    "nsh-extra": { "version": "0.10.0", "features": ["speech"] }
+  },
+  "capabilities": { "speech": true }
+}
