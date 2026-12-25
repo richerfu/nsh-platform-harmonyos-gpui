@@ -2,7 +2,6 @@
 # Verify the loadable libraries and launch resources without signing a HAP.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-api="${1:-26}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export NSH_HARMONYOS_GPUI_SOURCE="$PWD"
 cargo build --locked --bin nsh-platform-harmonyos-gpui
@@ -12,7 +11,7 @@ trap 'rm -rf "$sample"' EXIT
 for app in counter counter-rust; do
   mkdir "$sample/$app"
   tar -C "examples/$app" --exclude=.nsh --exclude=target -cf - . | tar -C "$sample/$app" -xf -
-  nsh package "$sample/$app" --target harmonyos-gpui --api "$api" --arch arm64 --no-hap --debug
+  nsh package "$sample/$app" --target harmonyos-gpui --api 26 --arch arm64 --no-hap --debug
   runner="$sample/$app/.nsh/harmonyos-gpui/runner"
   entry="$sample/$app/.nsh/out/harmonyos-gpui/entry"
   raw="$entry/src/main/resources/rawfile"
@@ -20,12 +19,7 @@ for app in counter counter-rust; do
   test -s "$entry/src/main/ets/pages/NativeHost.ets"
   test -s "$entry/src/main/cpp/types/libnsh_platform_harmonyos_gpui/Index.d.ts"
   test -s "$raw/nsh-launch.json"
-  if [[ "$api" == 26 ]]; then
-    grep -Fq '"api-26"' "$runner/Cargo.toml"
-  elif grep -Fq '"api-26"' "$runner/Cargo.toml"; then
-    echo "Unexpected api-26 feature for API $api" >&2
-    exit 1
-  fi
+  grep -Fq '"api-26"' "$runner/Cargo.toml"
   if [[ "$app" == counter-rust ]]; then
     test -s "$sample/$app/.nsh/rust-describe/rust-app/Cargo.toml"
     grep -F 'rust_app::root' "$runner/lib.rs"
