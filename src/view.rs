@@ -118,6 +118,8 @@ pub(crate) struct ViewState {
     pub(crate) concealed: bool,
     /// Scroll state (scroll views).
     pub(crate) scroll: Option<ScrollState>,
+    /// Keyboard dismissal policy for scroll views (`keyboardDismissMode`).
+    pub(crate) keyboard_dismiss: nsh_core::KeyboardDismissMode,
     /// Text content (text views).
     pub(crate) text: Option<crate::text::DrawnText>,
     /// Image content (image views).
@@ -157,6 +159,7 @@ impl ViewState {
                 s.can_zoom = true;
                 s
             }),
+            keyboard_dismiss: nsh_core::KeyboardDismissMode::default(),
             text: None,
             image: None,
             canvas: None,

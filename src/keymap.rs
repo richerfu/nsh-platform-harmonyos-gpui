@@ -249,7 +249,7 @@ fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
         alt: m.alt,
         shift: m.shift,
         cmd: m.meta,
-        alt_graph: false,
+        alt_graph: m.alt_graph,
     };
     Some(Keystroke {
         modifiers,

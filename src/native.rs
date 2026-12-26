@@ -489,8 +489,13 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
 /// and size): lays out and prepaints the elements of the components in
 /// that window at their containers' boxes and places its web views, each
 /// over a hitbox that keeps nsh's input away from it.
+pub(crate) fn slots_reset() {
+    media::slots_reset();
+}
+
 pub(crate) fn prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &mut App) {
     let this = surface.input_root().id();
+    let occluded_by_dialog = crate::system::has_dialog_on(surface, this);
     let hosts: Vec<(NodeId, HostRef)> = {
         let hosts = surface.native.hosts.borrow();
         let mut hosts: Vec<_> = hosts.iter().map(|(id, h)| (*id, h.item_ref())).collect();
@@ -524,7 +529,10 @@ pub(crate) fn prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &mut App)
                     focused.push((id, focus));
                 }
             }
-            HostRef::Web(item) | HostRef::Video(item) => item.prepaint(surface, geometry, window),
+            HostRef::Web(item) | HostRef::Video(item) => {
+                let effective = if occluded_by_dialog { None } else { geometry };
+                item.prepaint(surface, effective, window);
+            }
         }
     }
     *surface.native.focused.borrow_mut() = focused;

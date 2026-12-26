@@ -458,6 +458,105 @@ fn premultiplied(width: u32, height: u32, bgra: &[u8]) -> Result<sk::Pixmap, Str
     Ok(pixmap)
 }
 
+/// Copies the canvas' rasterized content into an offscreen `tiny-skia` pixmap
+/// (used by offscreen shader subtree snapshots). When the canvas has no cached
+/// pixels yet, is stale, or contains separate text layers, rasterizes the
+/// current drawing on demand so shapes and text always appear in snapshots.
+pub(crate) fn snapshot_canvas(
+    state: &ViewState,
+    text_system: Option<&Arc<gpui::TextSystem>>,
+    pixmap: &mut sk::PixmapMut<'_>,
+    transform: sk::Transform,
+    opacity: f32,
+    mask: Option<&sk::Mask>,
+) {
+    let Some(canvas) = state.canvas.as_ref() else {
+        return;
+    };
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let paint = sk::PixmapPaint {
+        opacity,
+        quality: sk::FilterQuality::Bilinear,
+        blend_mode: sk::BlendMode::SourceOver,
+    };
+    {
+        let cache = canvas.cache.borrow();
+        if let Some(recorded) = cache.as_ref()
+            && recorded.version == canvas.version
+            && recorded.region.x0 == 0
+            && recorded.region.y0 == 0
+            && recorded
+                .layers
+                .iter()
+                .all(|layer| matches!(layer, Layer::Pixels(..)))
+            && !recorded.layers.is_empty()
+        {
+            for layer in &recorded.layers {
+                if let Layer::Pixels(pm, _) = layer {
+                    let sx = w / pm.width().max(1) as f32;
+                    let sy = h / pm.height().max(1) as f32;
+                    let xform = transform.pre_concat(sk::Transform::from_scale(sx, sy));
+                    pixmap.draw_pixmap(0, 0, pm.as_ref(), &paint, xform, mask);
+                }
+            }
+            return;
+        }
+    }
+    let Some(drawing) = canvas.drawing.as_ref() else {
+        return;
+    };
+    if drawing.ops.is_empty() {
+        return;
+    }
+    let s = transform
+        .sx
+        .hypot(transform.ky)
+        .max(transform.kx.hypot(transform.sy))
+        .clamp(1.0, 4.0);
+    let pw = (w * s).ceil().clamp(1.0, 4096.0) as u32;
+    let ph = (h * s).ceil().clamp(1.0, 4096.0) as u32;
+    let sx_key = pw as f32 / w;
+    let sy_key = ph as f32 / h;
+    let key = Key {
+        linear: [sx_key, 0.0, 0.0, sy_key],
+        scale: sx_key.max(sy_key),
+        size: (w, h),
+    };
+    let region = IRect {
+        x0: 0,
+        y0: 0,
+        x1: pw as i32,
+        y1: ph as i32,
+    };
+    let system = text_system
+        .cloned()
+        .unwrap_or_else(|| Arc::new(gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem::new()))));
+    let shaping = WindowTextSystem::new(system.clone());
+    // Render with `gpui_text = false` so both vector ops and text glyphs land
+    // directly in `replay.pixmap` for the offscreen shader texture.
+    let mut replay = Replay::new(
+        &canvas.args,
+        &canvas.images,
+        (&shaping, &system),
+        key,
+        region,
+        (0.0, 0.0),
+        false,
+    );
+    for op in &drawing.ops {
+        replay.op(op);
+    }
+    if let Some(pm) = replay.pixmap.as_ref() {
+        let sx = w / pm.width().max(1) as f32;
+        let sy = h / pm.height().max(1) as f32;
+        let xform = transform.pre_concat(sk::Transform::from_scale(sx, sy));
+        pixmap.draw_pixmap(0, 0, pm.as_ref(), &paint, xform, mask);
+    }
+}
+
 /// Draws a canvas: rasterizes it first if needed.
 pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     // Pixmaps uploaded before and dropped since leave the atlas.
@@ -2136,12 +2235,13 @@ type Draw<'a> = &'a dyn Fn(&mut sk::Pixmap, sk::Transform, Option<&sk::Mask>, sk
 
 /// Font files registered by the app (`asset:/` fonts), for
 /// [`font_file`] to find besides the system's.
-static REGISTERED_FONTS: std::sync::Mutex<Vec<Arc<[u8]>>> = std::sync::Mutex::new(Vec::new());
+static REGISTERED_FONTS: std::sync::Mutex<Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// A font file was registered with GPUI's text system (any thread).
 pub(crate) fn font_registered(data: &[u8]) {
     let mut fonts = REGISTERED_FONTS.lock().unwrap_or_else(|e| e.into_inner());
-    fonts.push(Arc::from(data));
+    fonts.push(Arc::new(data.to_vec()));
 }
 
 /// The font files canvas text is outlined from (any thread: canvas
@@ -2289,7 +2389,7 @@ fn font_file(system: &gpui::TextSystem, id: gpui::FontId) -> Option<Arc<FontFile
             // Copied only while a search elsewhere holds the database.
             let db = Arc::make_mut(db);
             for data in &registered[fonts.registered..] {
-                db.load_font_data(data.to_vec());
+                db.load_font_source(fontdb::Source::Binary(Arc::clone(data)));
             }
             fonts.registered = registered.len();
             // Fonts not found before may be among them.
@@ -2312,6 +2412,16 @@ fn font_file(system: &gpui::TextSystem, id: gpui::FontId) -> Option<Arc<FontFile
     file
 }
 
+/// HarmonyOS system and theme font directories, matching `gpui-ohos`'s
+/// font loader search paths.
+const OHOS_FONT_DIRS: &[&str] = &[
+    "/system/fonts",
+    "/sys_prod/fonts",
+    "/System/fonts",
+    "/data/themes/a/app",
+    "/data/service/el1/public/for-all-app/fonts",
+];
+
 /// Starts finding the system's fonts on a worker (hundreds of
 /// milliseconds), unless it is done or under way.
 fn load_fonts(fonts: &mut Fonts) {
@@ -2324,7 +2434,11 @@ fn load_fonts(fonts: &mut Fonts) {
         .spawn(|| {
             let started = std::time::Instant::now();
             let mut db = fontdb::Database::new();
-            db.load_fonts_dir("/system/fonts");
+            for dir in OHOS_FONT_DIRS {
+                if std::path::Path::new(dir).is_dir() {
+                    db.load_fonts_dir(dir);
+                }
+            }
             log::debug!(
                 target: "nsh::perf",
                 "canvas: {} system font faces found in {:.1} ms",

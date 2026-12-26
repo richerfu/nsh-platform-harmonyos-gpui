@@ -225,6 +225,7 @@ impl Mounter {
                     crate::file_drop::invalidate(surface, *id);
                     crate::navigation::removing(surface, &view);
                     crate::native::deleted(surface, &view);
+                    crate::shader::deleted(surface, &view);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
                     {
@@ -313,6 +314,7 @@ impl Mounter {
                 if let Some(view) = &self.get(*id) {
                     view.state_mut().events = *events;
                     crate::input::events_changed(surface, view);
+                    crate::key_focus::events_changed(surface, view);
                     crate::access::events_changed(view);
                     crate::file_drop::events_changed(surface, view);
                 }
@@ -332,6 +334,7 @@ impl Mounter {
                 horizontal,
                 scrollbar_visible,
                 replaced,
+                keyboard_dismiss,
                 mirrored,
                 ..
             } => {
@@ -343,6 +346,7 @@ impl Mounter {
                         *scrollbar_visible,
                         *replaced,
                         *mirrored,
+                        *keyboard_dismiss,
                     );
                 }
             }
@@ -393,22 +397,31 @@ impl Mounter {
                     crate::canvas::set(surface, view, drawing.clone());
                 }
             }
-            // Only fills draw: an effect's or a transition's children show as
-            // they are (a transition changes them at once), a screen effect
-            // draws nothing, pages and dialogs come and go as they would
-            // without a shader.
-            MountItem::ShaderTransition { .. }
-            | MountItem::ShaderInput { .. }
-            | MountItem::NavShader { .. } => {}
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
+                if let Some(view) = &self.get(*id) {
+                    crate::shader::start_transition(surface, view, *duration, *reverse);
+                }
+            }
+            MountItem::ShaderInput { id } => {
+                if let Some(view) = &self.get(*id) {
+                    crate::shader::input_changed(surface, view);
+                }
+            }
+            MountItem::NavShader { id, shader } => {
+                if let Some(view) = &self.get(*id) {
+                    crate::navigation::nav_shader(surface, view, shader.clone());
+                }
+            }
             // GPU views draw nothing on this backend yet
             // (`docs/dev/gpu-views.md`).
             MountItem::GpuView { .. } => {}
             MountItem::Shader { id, layer } => {
                 if let Some(view) = &self.get(*id) {
-                    let fill = layer
-                        .clone()
-                        .filter(|l| l.role == nsh_core::shader::ShaderRole::Fill);
-                    crate::shader::set(surface, view, fill);
+                    crate::shader::set(surface, view, layer.clone());
                 }
             }
             MountItem::Gestures { id, values } => {
@@ -420,6 +433,7 @@ impl Mounter {
                 let Some(view) = &self.get(*id) else { return };
                 view.state_mut().props = props.clone();
                 crate::input::props_changed(surface, view);
+                crate::selectable_view::props_changed(surface, view);
                 crate::access::props_changed(view);
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
@@ -520,7 +534,7 @@ impl Mounter {
         let view = self.views.get(id);
         let view = view.as_ref();
         match command {
-            Command::Focus | Command::Blur
+            Command::Focus | Command::FocusInPlace | Command::Blur
                 if view.is_some_and(|v| v.kind() == ViewKind::WebView) =>
             {
                 if let Some(view) = view {
@@ -553,6 +567,28 @@ impl Mounter {
                 {
                     crate::text_input::set_selection(view, *start, *end);
                 }
+            }
+            Command::SetSelectionAt(point) => {
+                if let Some(view) = view
+                    && view.kind() == ViewKind::Input
+                {
+                    crate::text_input::set_selection_at(surface, view, *point);
+                }
+            }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    if view.kind() == ViewKind::Input {
+                        crate::text_input::commit_composition(surface, view);
+                    } else {
+                        crate::key_focus::ime::commit_composition(surface, view);
+                    }
+                }
+            }
+            Command::OpenEditMenu { bounds, actions } => {
+                crate::system::open_edit_menu(surface, id, *bounds, actions);
+            }
+            Command::CloseEditMenu => {
+                crate::system::close_edit_menu(surface);
             }
             Command::ClearSelection => {
                 if let Some(view) = view {
@@ -601,6 +637,7 @@ impl Mounter {
             | Command::Evaluate { .. }
             | Command::CancelEvaluate { .. }
             | Command::SendInput(_)
+            | Command::WebViewRequest(_)
             | Command::Seek(_)
             | Command::Native { .. } => {
                 if let Some(view) = view {

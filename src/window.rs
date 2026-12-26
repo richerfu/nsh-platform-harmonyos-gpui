@@ -43,9 +43,9 @@ use nsh_core::{
     EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
     desktop::{
         Backdrop, CloseReason, DesktopCommand, Display, DisplayId, OpenWindow, ResizeEdge,
-        TitleBarStyle, WindowAttributes, WindowCloseCause, WindowControl, WindowEvent,
-        WindowFrameStyle, WindowKind, WindowMode, WindowPlacement, WindowPointerEvents,
-        WindowPosition, WindowRequest, WindowState,
+        TitleBarControls, TitleBarStyle, WindowAttributes, WindowCloseCause, WindowControl,
+        WindowEvent, WindowFrameStyle, WindowKind, WindowMode, WindowPlacement,
+        WindowPointerEvents, WindowPosition, WindowRequest, WindowState,
     },
     geometry::Edges,
 };
@@ -180,6 +180,117 @@ pub(crate) fn focused_root(surface: &Surface) -> NodeId {
         .iter()
         .find(|w| w.state.get().is_some_and(|s| s.focused && s.visible))
         .map_or(ROOT_ID, |w| w.id)
+}
+
+/// The root node where a newly opened alert dialog should host: the active
+/// child `<Window>` if one is focused & visible, else the main `ROOT_ID`.
+pub(crate) fn active_dialog_root(surface: &Surface) -> NodeId {
+    focused_root(surface)
+}
+
+/// The window root Back should target when no explicit test target is set:
+/// the focused visible child `<Window>`, else a visible modal child `<Window>`,
+/// else the frontmost visible child `<Window>` if the main window is hidden,
+/// else `None` (the main window `ROOT_ID`).
+pub(crate) fn active_back_root(surface: &Surface) -> Option<NodeId> {
+    let focused = focused_root(surface);
+    if focused != ROOT_ID {
+        return Some(focused);
+    }
+    let windows = surface.windows.borrow();
+    if let Some(modal) = windows
+        .iter()
+        .rev()
+        .find(|w| w.modal && w.shown.get() && !w.hidden.get())
+    {
+        return Some(modal.id);
+    }
+    if surface.window_hidden.get() || surface.chrome.parked.get() {
+        return windows
+            .iter()
+            .rev()
+            .find(|w| w.shown.get() && !w.hidden.get())
+            .map(|w| w.id);
+    }
+    None
+}
+
+/// True when any child `<Window>` of `surface` is currently focused.
+pub(crate) fn any_active(surface: &Surface) -> bool {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .any(|w| w.shown.get() && !w.hidden.get() && w.state.get().is_some_and(|s| s.focused))
+}
+
+/// True when any child `<Window>` of `surface` is currently visible.
+pub(crate) fn any_visible(surface: &Surface) -> bool {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .any(|w| w.shown.get() && !w.hidden.get() && w.state.get().is_none_or(|s| s.visible))
+}
+
+/// Delivers live SceneBoard title-bar metrics and visibility updates from ArkTS.
+pub(crate) fn native_metrics(data: &serde_json::Value) {
+    native::on_metrics(data);
+    for surface in Surface::all_live() {
+        surface.invalidate();
+        invalidate_all(&surface);
+    }
+    crate::system::lifecycle_changed();
+}
+
+/// Returns SceneBoard title-bar insets for `window`, if reported.
+pub(crate) fn native_title_bar_insets(window: &Window) -> Option<Edges<Points>> {
+    native::title_bar_insets(window)
+}
+
+/// Returns the OpenHarmony WindowManager id for `window` (`0` = main window), if resolved.
+pub(crate) fn native_window_id(window: &Window) -> Option<i64> {
+    native::window_id(window)
+}
+
+/// Replays queued native window operations across windows awaiting native window IDs.
+pub(crate) fn flush_pending_native() {
+    native::flush_all_pending();
+}
+
+/// Button visibility flags `(minimizable, maximizable, closable)` of child window `id`.
+pub(crate) fn button_flags(surface: &Surface, id: NodeId) -> (bool, bool, bool) {
+    match get(surface, id) {
+        Some(w) => (
+            w.flag(|a| a.minimizable, true),
+            w.flag(|a| a.maximizable, true),
+            w.flag(|a| a.closable, true),
+        ),
+        None => (true, true, true),
+    }
+}
+
+/// Applies main-window title bar style and height natively on HarmonyOS using
+/// the full merged attributes so previously disabled buttons or `controls: "app"`
+/// are preserved.
+pub(crate) fn apply_main_title_bar(
+    window: &mut Window,
+    merged: &WindowAttributes,
+    style: TitleBarStyle,
+    frameless: bool,
+    height: Option<f32>,
+) {
+    native::set_title_bar_with_height(window, merged, style, frameless, height);
+}
+
+/// Parks the main ability window in background (tray / explicit quit mode).
+pub(crate) fn park_main() {
+    native::park_main();
+}
+
+/// Restores the main ability window from parked/minimized state.
+pub(crate) fn restore_main() {
+    native::restore_main();
 }
 
 /// Every window of the app's own draws again (what changed draws nothing:
@@ -841,7 +952,14 @@ pub(crate) fn main_should_close(surface: &Surface, window: &mut Window, cx: &mut
     if !crate::chrome::close_press(surface, CloseReason::CloseButton) {
         return false;
     }
-    !crate::chrome::ask_to_close(surface, crate::CloseRequest::Close, window, cx)
+    if crate::chrome::ask_to_close(surface, crate::CloseRequest::Close, window, cx) {
+        return false;
+    }
+    if surface.chrome.should_park_on_close() {
+        crate::chrome::park_main(surface);
+        return false;
+    }
+    true
 }
 
 // --- Commands ---------------------------------------------------------------------------
@@ -1197,21 +1315,38 @@ fn apply(
     _cx: &mut App,
 ) {
     if let Some(own) = own {
+        let merged = own.attributes.borrow().clone();
         if let Some(title) = &attributes.title {
             window.set_window_title(title);
         }
         if let Some(bar) = &attributes.title_bar {
-            native::set_title_bar(window, bar.style, own.flag(frameless, false));
+            native::set_title_bar_with_height(
+                window,
+                &merged,
+                bar.style,
+                own.flag(frameless, false),
+                bar.height.map(|h| h.0),
+            );
             #[cfg(target_os = "macos")]
             if let Some(offset) = bar.controls_offset {
                 window.set_traffic_light_position(gpui::point(px(offset.x.0), px(offset.y.0)));
             }
         }
         if attributes.frame.is_some() {
-            let style = own
-                .attribute(|a| a.title_bar.as_ref().map(|b| b.style))
+            let (style, height) = own
+                .attribute(|a| {
+                    a.title_bar
+                        .as_ref()
+                        .map(|b| (b.style, b.height.map(|h| h.0)))
+                })
                 .unwrap_or_default();
-            native::set_title_bar(window, style, own.flag(frameless, false));
+            native::set_title_bar_with_height(
+                window,
+                &merged,
+                style,
+                own.flag(frameless, false),
+                height,
+            );
         }
         if (attributes.title_bar.is_some() || attributes.frame.is_some()) && own.shown.get() {
             report_title_bar(surface, own, window);
@@ -1250,7 +1385,11 @@ fn apply(
             });
         box_none::set(window, area);
     }
-    native::apply(window, attributes);
+    let merged = match own {
+        Some(w) => w.attributes.borrow().clone(),
+        None => surface.chrome.attributes.borrow().clone(),
+    };
+    native::apply(window, &merged, attributes);
     if own.is_some() {
         follow_simulated_scheme(window);
     }
@@ -1435,11 +1574,15 @@ fn root_resized(surface: &Surface, w: &AppWindow, width: f32, height: f32) {
         // the environment.
         surface.control(|c| c.set_root_size(w.id, size, EdgeInsets::default()));
         crate::navigation::window_resized(surface, w.id);
+        crate::system::window_resized(surface, w.id, width, height);
     }
 }
 
-/// GPUI's kind of window for a window kind (the attributes refine it).
-pub(crate) fn gpui_kind(kind: WindowKind) -> gpui::WindowKind {
+/// GPUI's kind of window for a window kind and modality (the attributes refine it).
+pub(crate) fn gpui_kind(kind: WindowKind, modal: bool) -> gpui::WindowKind {
+    if modal || kind == WindowKind::Dialog {
+        return gpui::WindowKind::Dialog;
+    }
     match kind {
         WindowKind::Panel => gpui::WindowKind::Floating,
         WindowKind::Popup | WindowKind::Overlay => gpui::WindowKind::PopUp,
@@ -1592,13 +1735,17 @@ fn open_gpui(surface: &Rc<Surface>, w: &Rc<AppWindow>, open: &OpenWindow, cx: &m
             .map(|p| gpui::point(px(p.x.0), px(p.y.0))),
     });
     let (window_bounds, display) = open_bounds(surface, open, display, cx);
+    let activate_open =
+        a.activate.unwrap_or(true) && a.focusable.unwrap_or(true) && !in_background(cx);
     let options = gpui::WindowOptions {
         window_bounds: Some(window_bounds),
         titlebar,
-        // Shown with its first frame ([`first_frame`]).
-        focus: false,
-        show: false,
-        kind: gpui_kind(w.kind),
+        // On HarmonyOS, `OhosWindow` stays in `WindowVisibility::Hidden` and
+        // never pumps `first_frame` if `show: false`. Open visibly while
+        // respecting `activate` / `focusable` / background mode for focus.
+        focus: activate_open,
+        show: true,
+        kind: gpui_kind(w.kind, w.modal),
         is_movable: a.movable.unwrap_or(true),
         app_owns_titlebar_drag: hidden_bar || frameless,
         is_resizable: a.resizable.unwrap_or(true),
@@ -1703,6 +1850,8 @@ fn destroy(surface: &Surface, w: &Rc<AppWindow>) {
     w.view.clear_invalidate();
     crate::access::window_closed(surface, w.id);
     crate::navigation::window_closed(surface, w.id);
+    crate::system::window_closed(surface, w.id);
+    crate::text_input::window_closed(surface, w.id);
     crate::surface::place_items(&w.placed, Vec::new());
     w.subscriptions.borrow_mut().clear();
     // A modal window gives its parent its input back.
@@ -1844,16 +1993,22 @@ fn report_title_bar(surface: &Rc<Surface>, w: &Rc<AppWindow>, window: &Window) {
     let area = {
         let a = w.attributes.borrow();
         let bar = a.title_bar.as_ref();
+        let native_insets = native::title_bar_insets(window);
+        let client_decorated = matches!(
+            window.window_decorations(),
+            gpui::Decorations::Client { .. }
+        ) || (cfg!(target_env = "ohos")
+            && native::window_id(window) != Some(0)
+            && native_insets.is_none());
         crate::chrome::own_title_bar_area(
             bar.is_some_and(|b| b.style == TitleBarStyle::Hidden),
             frameless(&a).unwrap_or(false),
             window.is_fullscreen(),
-            matches!(
-                window.window_decorations(),
-                gpui::Decorations::Client { .. }
-            ),
+            client_decorated,
+            bar.is_some_and(|b| b.controls == TitleBarControls::App),
             bar.and_then(|b| b.height).map(|h| h.0),
             bar.and_then(|b| b.controls_offset).map(|p| (p.x.0, p.y.0)),
+            native_insets,
         )
     };
     if w.title_bar.replace(Some(area)) == Some(area) {
@@ -1991,6 +2146,7 @@ impl WindowView {
         subscriptions.push(
             cx.observe_window_visibility(gw, |view: &mut WindowView, _, gw, cx| {
                 view.state_changed(gw, cx, true);
+                crate::system::lifecycle_changed();
             }),
         );
         // The close button, Alt+F4, the taskbar: the policy answers.
@@ -2028,6 +2184,7 @@ impl WindowView {
             }
         }
         self.state_changed(gw, cx, true);
+        crate::system::lifecycle_changed();
         cx.notify();
     }
 
@@ -2043,6 +2200,7 @@ impl WindowView {
 
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        native::flush_pending(window);
         let root = gpui::div()
             .key_context("NshWindow")
             .track_focus(&self.focus)
@@ -2052,24 +2210,62 @@ impl Render for WindowView {
             return root;
         };
         let w = &self.window;
-        // A hidden title bar's controls, as the main window draws them.
-        let parts = {
+        let (frameless_win, hidden, app_controls, bar_height, resizable, title) = {
             let a = w.attributes.borrow();
             let bar = a.title_bar.as_ref();
-            let hidden = bar.is_some_and(|b| b.style == TitleBarStyle::Hidden);
-            if hidden && !frameless(&a).unwrap_or(false) {
-                crate::chrome::own_window_parts(
-                    &surface,
-                    w.id,
-                    bar.and_then(|b| b.height).map(|h| h.0),
-                    a.resizable.unwrap_or(true),
-                    window,
-                    cx,
-                )
-            } else {
-                Vec::new()
-            }
+            (
+                frameless(&a).unwrap_or(false),
+                bar.is_some_and(|b| b.style == TitleBarStyle::Hidden),
+                bar.is_some_and(|b| b.controls == TitleBarControls::App),
+                bar.and_then(|b| b.height).map(|h| h.0),
+                a.resizable.unwrap_or(true),
+                a.title.clone().unwrap_or_default(),
+            )
         };
+        let ohos_child_client_bar = cfg!(target_env = "ohos")
+            && !frameless_win
+            && !window.is_fullscreen()
+            && !app_controls
+            && native::window_id(window) != Some(0)
+            && native::title_bar_insets(window).is_none();
+        let show_title_row = ohos_child_client_bar && !hidden;
+        let parts = if hidden && !frameless_win {
+            crate::chrome::own_window_parts(
+                &surface,
+                w.id,
+                bar_height,
+                resizable,
+                app_controls,
+                window,
+                cx,
+            )
+        } else if show_title_row && resizable && !window.is_maximized() {
+            crate::chrome::own_resize_edges()
+        } else {
+            Vec::new()
+        };
+        if show_title_row {
+            let body = gpui::div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .relative()
+                .child(WindowElement {
+                    surface: surface.clone(),
+                    window: w.clone(),
+                    focus: self.focus.clone(),
+                    view: cx.entity().downgrade(),
+                })
+                .child(crate::chrome::drag_area(&surface, Some(w.id)));
+            return root
+                .flex()
+                .flex_col()
+                .child(crate::chrome::own_title_row(
+                    &surface, w.id, &title, window, cx,
+                ))
+                .child(body)
+                .children(parts);
+        }
         root.child(WindowElement {
             surface: surface.clone(),
             window: w.clone(),
@@ -2081,9 +2277,9 @@ impl Render for WindowView {
     }
 }
 
-/// The window's input handler while a field of the surface has the focus:
-/// text and input methods go to that field ([`crate::text_input::ime`]),
-/// placed in this window.
+/// The window's input handler while a field or custom `onTextInput` view of
+/// the surface has the focus: text and input methods go to
+/// [`crate::text_input::ime`] or [`crate::key_focus::ime`].
 impl gpui::EntityInputHandler for WindowView {
     fn text_for_range(
         &mut self,
@@ -2093,7 +2289,14 @@ impl gpui::EntityInputHandler for WindowView {
         _cx: &mut Context<Self>,
     ) -> Option<String> {
         let surface = self.surface.upgrade()?;
-        crate::text_input::ime::text_for_range(&surface, range, adjusted)
+        let _in = enter(&surface, Some(self.window.id));
+        if crate::system::dialog_ime::active(&surface) {
+            crate::system::dialog_ime::text_for_range(&surface, range, adjusted)
+        } else if crate::text_input::focused(&surface).is_some() {
+            crate::text_input::ime::text_for_range(&surface, range, adjusted)
+        } else {
+            crate::key_focus::ime::text_for_range(&surface, range, adjusted)
+        }
     }
 
     fn selected_text_range(
@@ -2103,7 +2306,14 @@ impl gpui::EntityInputHandler for WindowView {
         _cx: &mut Context<Self>,
     ) -> Option<gpui::UTF16Selection> {
         let surface = self.surface.upgrade()?;
-        crate::text_input::ime::selected_text_range(&surface)
+        let _in = enter(&surface, Some(self.window.id));
+        if crate::system::dialog_ime::active(&surface) {
+            crate::system::dialog_ime::selected_text_range(&surface)
+        } else if crate::text_input::focused(&surface).is_some() {
+            crate::text_input::ime::selected_text_range(&surface)
+        } else {
+            crate::key_focus::ime::selected_text_range(&surface)
+        }
     }
 
     fn marked_text_range(
@@ -2112,13 +2322,26 @@ impl gpui::EntityInputHandler for WindowView {
         _cx: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
         let surface = self.surface.upgrade()?;
-        crate::text_input::ime::marked_text_range(&surface)
+        let _in = enter(&surface, Some(self.window.id));
+        if crate::system::dialog_ime::active(&surface) {
+            crate::system::dialog_ime::marked_text_range(&surface)
+        } else if crate::text_input::focused(&surface).is_some() {
+            crate::text_input::ime::marked_text_range(&surface)
+        } else {
+            crate::key_focus::ime::marked_text_range(&surface)
+        }
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(surface) = self.surface.upgrade() {
             let _in = enter(&surface, Some(self.window.id));
-            crate::text_input::ime::unmark_text(&surface);
+            if crate::system::dialog_ime::active(&surface) {
+                crate::system::dialog_ime::unmark_text(&surface);
+            } else if crate::text_input::focused(&surface).is_some() {
+                crate::text_input::ime::unmark_text(&surface);
+            } else {
+                crate::key_focus::ime::unmark_text(&surface);
+            }
         }
         crate::rt::flush(cx);
     }
@@ -2132,7 +2355,13 @@ impl gpui::EntityInputHandler for WindowView {
     ) {
         if let Some(surface) = self.surface.upgrade() {
             let _in = enter(&surface, Some(self.window.id));
-            crate::text_input::ime::replace_text_in_range(&surface, range, text);
+            if crate::system::dialog_ime::active(&surface) {
+                crate::system::dialog_ime::replace_text_in_range(&surface, range, text);
+            } else if crate::text_input::focused(&surface).is_some() {
+                crate::text_input::ime::replace_text_in_range(&surface, range, text);
+            } else {
+                crate::key_focus::ime::replace_text_in_range(&surface, range, text);
+            }
         }
         crate::rt::flush(cx);
     }
@@ -2147,7 +2376,19 @@ impl gpui::EntityInputHandler for WindowView {
     ) {
         if let Some(surface) = self.surface.upgrade() {
             let _in = enter(&surface, Some(self.window.id));
-            crate::text_input::ime::replace_and_mark_text_in_range(&surface, range, text, selected);
+            if crate::system::dialog_ime::active(&surface) {
+                crate::system::dialog_ime::replace_and_mark_text_in_range(
+                    &surface, range, text, selected,
+                );
+            } else if crate::text_input::focused(&surface).is_some() {
+                crate::text_input::ime::replace_and_mark_text_in_range(
+                    &surface, range, text, selected,
+                );
+            } else {
+                crate::key_focus::ime::replace_and_mark_text_in_range(
+                    &surface, range, text, selected,
+                );
+            }
         }
         crate::rt::flush(cx);
     }
@@ -2161,7 +2402,13 @@ impl gpui::EntityInputHandler for WindowView {
     ) -> Option<Bounds<Pixels>> {
         let surface = self.surface.upgrade()?;
         let _in = enter(&surface, Some(self.window.id));
-        crate::text_input::ime::bounds_for_range(&surface, range)
+        if crate::system::dialog_ime::active(&surface) {
+            crate::system::dialog_ime::bounds_for_range(&surface, range)
+        } else if crate::text_input::focused(&surface).is_some() {
+            crate::text_input::ime::bounds_for_range(&surface, range)
+        } else {
+            crate::key_focus::ime::bounds_for_range(&surface, range)
+        }
     }
 
     fn character_index_for_point(
@@ -2172,7 +2419,11 @@ impl gpui::EntityInputHandler for WindowView {
     ) -> Option<usize> {
         let surface = self.surface.upgrade()?;
         let _in = enter(&surface, Some(self.window.id));
-        crate::text_input::ime::character_index_for_point(&surface, point)
+        if crate::system::dialog_ime::active(&surface) {
+            crate::system::dialog_ime::character_index_for_point(&surface, point)
+        } else {
+            crate::text_input::ime::character_index_for_point(&surface, point)
+        }
     }
 
     fn set_selected_text_range(
@@ -2182,7 +2433,12 @@ impl gpui::EntityInputHandler for WindowView {
         cx: &mut Context<Self>,
     ) {
         if let Some(surface) = self.surface.upgrade() {
-            crate::text_input::ime::set_selected_text_range(&surface, range);
+            let _in = enter(&surface, Some(self.window.id));
+            if crate::system::dialog_ime::active(&surface) {
+                crate::system::dialog_ime::set_selected_text_range(&surface, range);
+            } else {
+                crate::text_input::ime::set_selected_text_range(&surface, range);
+            }
         }
         crate::rt::flush(cx);
     }
@@ -2193,7 +2449,14 @@ impl gpui::EntityInputHandler for WindowView {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let surface = self.surface.upgrade()?;
-        crate::text_input::ime::text_length_utf16(&surface)
+        let _in = enter(&surface, Some(self.window.id));
+        if crate::system::dialog_ime::active(&surface) {
+            crate::system::dialog_ime::text_length_utf16(&surface)
+        } else if crate::text_input::focused(&surface).is_some() {
+            crate::text_input::ime::text_length_utf16(&surface)
+        } else {
+            crate::key_focus::ime::text_length_utf16(&surface)
+        }
     }
 
     fn text_input_configuration(
@@ -2202,7 +2465,14 @@ impl gpui::EntityInputHandler for WindowView {
         _cx: &mut Context<Self>,
     ) -> gpui::TextInputConfiguration {
         match self.surface.upgrade() {
-            Some(surface) => crate::text_input::ime::configuration(&surface),
+            Some(surface) => {
+                let _in = enter(&surface, Some(self.window.id));
+                if crate::system::dialog_ime::active(&surface) {
+                    crate::system::dialog_ime::configuration()
+                } else {
+                    crate::text_input::ime::configuration(&surface)
+                }
+            }
             None => Default::default(),
         }
     }

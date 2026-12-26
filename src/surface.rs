@@ -240,12 +240,20 @@ pub(crate) struct Surface {
     /// Mouse buttons pressed on the surface (bit per button): their moves
     /// and releases are the surface's wherever they happen.
     pub(crate) input_pressed: Cell<u8>,
+    /// Whether the active primary press came from touch compatibility synthesis.
+    pub(crate) input_touch_press: Cell<bool>,
+    /// Whether a direct `TouchDragEvent` gesture is currently claimed.
+    pub(crate) touch_dragging: Cell<bool>,
+    /// Whether a `LongPressEvent` gesture is currently claimed.
+    pub(crate) long_pressing: Cell<bool>,
+    /// Whether any real `MouseMoveEvent` has been observed on this surface.
+    pub(crate) seen_mouse_move: Cell<bool>,
     /// The mouse is over the surface.
     pub(crate) input_hovered: Cell<bool>,
     /// A field took the surface's focus. The view takes the window's at the
     /// next paint, or the keys for the field go to whatever element of the
     /// embedding app had it ([`crate::events::install`]).
-    pub(crate) window_focus_requested: Cell<bool>,
+    pub(crate) window_focus_requested: RefCell<rustc_hash::FxHashSet<Option<NodeId>>>,
     /// The surface's window is not presented (minimized, on another
     /// workspace, a suspended Wayland toplevel): its caret does not blink
     /// ([`crate::text_input::window_visibility`]). Kept across the app's
@@ -268,6 +276,10 @@ pub(crate) struct Surface {
     last_tick: Cell<f64>,
     /// A tick runs: what it adds is scheduled when it ends.
     ticking: Cell<bool>,
+    /// True while [`Surface::tick`] runs for a drawn frame (as opposed to a
+    /// background deadline timer), so transitions commit their first frame
+    /// timestamp via `step_frame`.
+    draw_tick: Cell<bool>,
     /// A batch was applied since the last tick: it may have moved what the
     /// frame clients last reported (a transition retargeted), so a tick is
     /// due at once ([`Surface::deadline`]).
@@ -347,6 +359,22 @@ pub(crate) struct Surface {
     /// The root view's anchored overlays shown past the surface's edges
     /// ([`crate::beyond`]).
     pub(crate) beyond: crate::beyond::State,
+    /// Scheme / universal URLs delivered before an engine started.
+    pending_urls: RefCell<Vec<String>>,
+    /// Theme tokens pushed by `Command::Tokens` for native chrome/dialogs.
+    pub(crate) theme_tokens: RefCell<Option<Arc<nsh_core::element::Tokens>>>,
+    /// Native audio playback engine (`Command::Audio`).
+    pub(crate) audio: crate::audio::Audio,
+    /// Last mobile status bar config (`Command::StatusBar`/`SetStatusBar`).
+    pub(crate) status_bar: Cell<Option<nsh_core::StatusBarConfig>>,
+    /// Whether this surface applied a non-default mobile orientation mask.
+    pub(crate) orientations_set: Cell<bool>,
+    /// Last perf monitor mode (`Command::PerfMonitorMode`).
+    pub(crate) perf_mode: Cell<nsh_core::FpsMode>,
+    /// Explicit text shaping locale (`Command::TextLocale`).
+    pub(crate) text_locale: RefCell<Option<nsh_core::platform::Locale>>,
+    /// Live `ohos-net-connection-binding` subscription handle.
+    pub(crate) network_sub: RefCell<Option<Arc<crate::services::network_monitor::SurfaceHandle>>>,
 }
 
 impl Surface {
@@ -381,8 +409,12 @@ impl Surface {
             origin: Cell::new((0.0, 0.0)),
             invalid: Cell::new(false),
             input_pressed: Cell::new(0),
+            input_touch_press: Cell::new(false),
+            touch_dragging: Cell::new(false),
+            long_pressing: Cell::new(false),
+            seen_mouse_move: Cell::new(false),
             input_hovered: Cell::new(false),
-            window_focus_requested: Cell::new(false),
+            window_focus_requested: RefCell::default(),
             window_hidden: Cell::new(false),
             environment: Cell::new(environment),
             app_font_scale: Cell::default(),
@@ -391,6 +423,7 @@ impl Surface {
             frame_clients: RefCell::default(),
             last_tick: Cell::new(f64::NEG_INFINITY),
             ticking: Cell::new(false),
+            draw_tick: Cell::new(false),
             restep: Cell::new(false),
             keeper: Cell::new(None),
             shader_renderer: std::cell::OnceCell::new(),
@@ -424,6 +457,14 @@ impl Surface {
             windows: RefCell::default(),
             input_root: RefCell::default(),
             beyond: Default::default(),
+            pending_urls: RefCell::default(),
+            theme_tokens: RefCell::new(None),
+            audio: crate::audio::Audio::default(),
+            status_bar: Cell::new(None),
+            orientations_set: Cell::new(false),
+            perf_mode: Cell::new(nsh_core::FpsMode::default()),
+            text_locale: RefCell::new(None),
+            network_sub: RefCell::new(None),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
@@ -440,9 +481,58 @@ impl Surface {
         SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
     }
 
+    /// All live surfaces on this (main) thread, newest last.
+    pub(crate) fn all_live() -> Vec<Rc<Surface>> {
+        SURFACES.with(|s| {
+            let mut entries: Vec<(u64, Rc<Surface>)> = s
+                .borrow()
+                .iter()
+                .filter_map(|(&k, w)| w.upgrade().map(|surface| (k, surface)))
+                .collect();
+            entries.sort_by_key(|(k, _)| *k);
+            entries.into_iter().map(|(_, surface)| surface).collect()
+        })
+    }
+
+    /// Delivers an inbound URL (`EventKind::UrlScheme`) to the running app,
+    /// or queues it until the engine starts.
+    pub(crate) fn open_url(&self, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        if self.running() {
+            self.event(
+                ROOT_ID,
+                EventKind::UrlScheme,
+                EventPayload::Map(vec![(
+                    nsh_core::url_scheme::URL,
+                    nsh_core::PayloadValue::Str(url.to_owned()),
+                )]),
+            );
+            self.invalidate();
+            return;
+        }
+        let mut pending = self.pending_urls.borrow_mut();
+        if pending.len() >= nsh_core::url_scheme::MAX_PENDING {
+            pending.remove(0);
+        }
+        pending.push(url.to_owned());
+    }
+
     /// Its key ([`Surface::by_key`]).
     pub(crate) fn key(&self) -> u64 {
         self.key
+    }
+
+    /// Requests GPUI keyboard focus on window root `root` (`None` = main window)
+    /// during the next frame paint.
+    pub(crate) fn request_window_focus(&self, root: Option<NodeId>) {
+        self.window_focus_requested.borrow_mut().insert(root);
+    }
+
+    /// Consumes a pending GPUI keyboard focus request for window root `root`.
+    pub(crate) fn take_window_focus_request(&self, root: Option<NodeId>) -> bool {
+        self.window_focus_requested.borrow_mut().remove(&root)
     }
 
     /// Pixels per point (the window's scale factor).
@@ -497,7 +587,11 @@ impl Surface {
         self.stop();
         *self.access.borrow_mut() = Arc::new(match &config.app {
             nsh_engine::App::Js(bundle) => bundle.policy.access(),
-            nsh_engine::App::Rust(_) => nsh_engine::Policy::default().access(),
+            nsh_engine::App::Rust(root) => nsh_engine::Policy {
+                declared: root.capabilities_ref().cloned(),
+                ..nsh_engine::Policy::default()
+            }
+            .access(),
         });
         let env = self.environment.get();
         config.viewport = Size::new(env.window.width, env.window.height);
@@ -548,6 +642,10 @@ impl Surface {
                 }
                 *self.control.borrow_mut() = Some(engine.control());
                 *self.engine.borrow_mut() = Some(engine);
+                let pending = std::mem::take(&mut *self.pending_urls.borrow_mut());
+                for url in pending {
+                    self.open_url(&url);
+                }
             }
             Err(err) => log::error!("cannot start the engine: {err}"),
         }
@@ -564,7 +662,35 @@ impl Surface {
         self.mounter.borrow_mut().clear();
         self.content_height.set(None);
         self.native.clear();
+        self.audio.close();
+        *self.theme_tokens.borrow_mut() = None;
+        let reset_status_bar = self.status_bar.take().is_some();
+        let reset_orientations = self.orientations_set.replace(false);
+        if !self.environment.get().desktop() {
+            let others: Vec<Rc<Surface>> = Surface::all_live()
+                .into_iter()
+                .filter(|s| s.key != self.key && s.running())
+                .collect();
+            if reset_status_bar && !others.iter().any(|s| s.status_bar.get().is_some()) {
+                crate::bridge::send(serde_json::json!({
+                    "kind": "status-bar",
+                    "target": 0,
+                    "window": 0,
+                    "statusBar": { "reset": true }
+                }));
+            }
+            if reset_orientations && !others.iter().any(|s| s.orientations_set.get()) {
+                crate::bridge::send(serde_json::json!({
+                    "kind": "orientations",
+                    "target": 0,
+                    "window": 0,
+                    "orientations": 0
+                }));
+            }
+        }
+        *self.text_locale.borrow_mut() = None;
         crate::system::clear(self);
+        crate::chrome::stopped(self);
         crate::key_focus::forget(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
@@ -677,9 +803,13 @@ impl Surface {
     /// app's settings over the system's.
     pub(crate) fn set_environment(&self, mut environment: Environment) {
         self.host_environment.get().apply(&mut environment);
-        if self.environment.replace(environment) != environment {
+        let old = self.environment.replace(environment);
+        if old != environment {
             self.control(|c| c.set_environment(environment));
             crate::system::environment_applied(self);
+            if old.locale != environment.locale || old.rtl != environment.rtl {
+                crate::access::locale_changed(self);
+            }
         }
     }
 
@@ -918,11 +1048,21 @@ impl Surface {
 
     /// [`Surface::on_draw`] while the animation graph is borrowed (its
     /// writes into the views): asks for a frame without looking at it.
-    pub(crate) fn add_frame_client(&self, mut f: impl FnMut(&Rc<Surface>, f64) -> bool + 'static) {
-        self.frame_clients
-            .borrow_mut()
-            .push((Box::new(move |surface, now| f(surface, now).into()), None));
+    pub(crate) fn add_frame_client(&self, f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static) {
+        self.frame_clients.borrow_mut().push((Box::new(f), None));
         self.invalidate();
+    }
+
+    /// True while the current tick is driven by a drawn window frame.
+    pub(crate) fn is_draw_tick(&self) -> bool {
+        self.draw_tick.get()
+    }
+
+    /// Runs [`Surface::tick`] for a drawn window frame (`is_draw_tick() == true`).
+    pub(crate) fn tick_drawn(self: &Rc<Self>) {
+        self.draw_tick.set(true);
+        self.tick();
+        self.draw_tick.set(false);
     }
 
     /// Whether a native animation runs: the graph's (not one looping

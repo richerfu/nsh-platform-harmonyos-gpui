@@ -3,6 +3,7 @@
 
 use crate::cli::{
     Action, Options, nshm,
+    project::Config,
     sdk::{ApiLevel, Arch, Ndk},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -32,12 +33,12 @@ fn quoted_path(path: &Path) -> Result<String> {
     ))
 }
 
-fn needs_speech(metadata: &serde_json::Value) -> bool {
+fn package_has_feature(metadata: &serde_json::Value, package_name: &str, feature: &str) -> bool {
     metadata["packages"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|package| package["name"] == "nsh-extra")
+        .filter(|package| package["name"] == package_name)
         .any(|package| {
             metadata["resolve"]["nodes"]
                 .as_array()
@@ -47,13 +48,45 @@ fn needs_speech(metadata: &serde_json::Value) -> bool {
                     node["id"] == package["id"]
                         && node["features"]
                             .as_array()
-                            .is_some_and(|f| f.iter().any(|f| f == "speech"))
+                            .is_some_and(|f| f.iter().any(|f| f == feature))
                 })
         })
 }
 
+fn needs_speech(metadata: &serde_json::Value) -> bool {
+    package_has_feature(metadata, "nsh-extra", "speech")
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ResolvedFeatures {
+    speech: bool,
+    extra: Vec<&'static str>,
+}
+
+fn resolve_metadata_features(metadata: &serde_json::Value, rust: bool) -> ResolvedFeatures {
+    let mut out = ResolvedFeatures {
+        speech: needs_speech(metadata),
+        extra: Vec::new(),
+    };
+    if rust {
+        for (pkg, feat, backend_feat) in [
+            ("nsh-core", "shader", "shader"),
+            ("nsh-engine", "shader", "shader"),
+            ("nsh-core", "websocket", "websocket"),
+            ("nsh-engine", "websocket", "websocket"),
+            ("nsh-core", "updater", "updater"),
+            ("nsh-engine", "updater", "updater"),
+        ] {
+            if package_has_feature(metadata, pkg, feat) && !out.extra.contains(&backend_feat) {
+                out.extra.push(backend_feat);
+            }
+        }
+    }
+    out
+}
+
 // Resolve the app's own features before enabling the matching platform backend.
-fn speech_enabled(dir: &Path, arch: Arch) -> Result<bool> {
+fn inspect_features(dir: &Path, arch: Arch, rust: bool) -> Result<ResolvedFeatures> {
     let output = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .current_dir(dir)
         .args([
@@ -70,7 +103,10 @@ fn speech_enabled(dir: &Path, arch: Arch) -> Result<bool> {
         "cargo metadata failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Ok(needs_speech(&serde_json::from_slice(&output.stdout)?))
+    Ok(resolve_metadata_features(
+        &serde_json::from_slice(&output.stdout)?,
+        rust,
+    ))
 }
 
 fn backend_source(explicit: Option<&Path>, manifest: &Path) -> Result<Option<PathBuf>> {
@@ -98,9 +134,10 @@ pub(crate) fn write(
     dir: &Path,
     app: &Path,
     arch: Arch,
-    rust: bool,
+    config: &Config,
     opts: &Options,
 ) -> Result<bool> {
+    let rust = config.rust();
     let explicit = env::var_os("NSH_HARMONYOS_GPUI_SOURCE").map(PathBuf::from);
     let source = backend_source(explicit.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))?;
     let mut features = if rust {
@@ -108,6 +145,16 @@ pub(crate) fn write(
     } else {
         vec!["backend"]
     };
+    if rust {
+        for feature in ["shader", "websocket", "updater"] {
+            if config.has_feature(feature) && !features.contains(&feature) {
+                features.push(feature);
+            }
+        }
+        if config.has_updater() && !features.contains(&"updater") {
+            features.push("updater");
+        }
+    }
     if opts.api == ApiLevel::Api26 {
         features.push("api-26");
     }
@@ -135,7 +182,16 @@ crate-type = ["cdylib"]
 [profile.dev]
 debug = 0
 
+[profile.dev.package.quickjs-jit-sys]
+opt-level = 3
+
+[profile.dev.package.taffy]
+opt-level = 3
+
 [profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 strip = "debuginfo"
 
 [build-dependencies]
@@ -224,16 +280,28 @@ backend = {{ package = "nsh-platform-harmonyos-gpui", {}, features = {features:?
     {
         fs::copy(source.join("Cargo.lock"), dir.join("Cargo.lock"))?;
     }
-    let speech = has_modules && speech_enabled(dir, arch)?;
-    if speech {
+    let resolved = if has_modules {
+        inspect_features(dir, arch, rust)?
+    } else {
+        ResolvedFeatures::default()
+    };
+    let mut extra_features = resolved.extra;
+    if resolved.speech {
+        extra_features.push("speech");
+    }
+    if !extra_features.is_empty() {
         let mut doc: toml::Table = toml::from_str(&manifest)?;
-        doc["dependencies"]["backend"]["features"]
+        let list = doc["dependencies"]["backend"]["features"]
             .as_array_mut()
-            .unwrap()
-            .push("speech".into());
+            .unwrap();
+        for feat in extra_features {
+            if !list.iter().any(|item| item.as_str() == Some(feat)) {
+                list.push(feat.into());
+            }
+        }
         fs::write(file, toml::to_string(&doc)?)?;
     }
-    Ok(speech)
+    Ok(resolved.speech)
 }
 
 pub(crate) fn build(
@@ -313,13 +381,37 @@ mod tests {
     }
 
     #[test]
-    fn speech_feature_must_be_resolved_on_nsh_extra() {
+    fn speech_and_rust_root_features_resolve_from_metadata() {
         let mut metadata = json!({
-            "packages": [{"name":"nsh-extra","id":"extra"}, {"name":"other","id":"other"}],
-            "resolve": {"nodes":[{"id":"extra","features":[]},{"id":"other","features":["speech"]}]}
+            "packages": [
+                {"name":"nsh-extra","id":"extra"},
+                {"name":"nsh-engine","id":"engine"},
+                {"name":"other","id":"other"}
+            ],
+            "resolve": {
+                "nodes":[
+                    {"id":"extra","features":[]},
+                    {"id":"engine","features":["shader","websocket","updater"]},
+                    {"id":"other","features":["speech"]}
+                ]
+            }
         });
         assert!(!needs_speech(&metadata));
+        assert_eq!(
+            resolve_metadata_features(&metadata, true),
+            ResolvedFeatures {
+                speech: false,
+                extra: vec!["shader", "websocket", "updater"],
+            }
+        );
         metadata["resolve"]["nodes"][0]["features"] = json!(["speech"]);
         assert!(needs_speech(&metadata));
+        assert_eq!(
+            resolve_metadata_features(&metadata, false),
+            ResolvedFeatures {
+                speech: true,
+                extra: vec![],
+            }
+        );
     }
 }

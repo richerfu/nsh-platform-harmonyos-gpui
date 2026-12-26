@@ -1048,7 +1048,9 @@ pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
 }
 
 /// The element with the accessibility focus in the current window
-/// ([`current`]): the focused text field when it is in that window.
+/// ([`current`]): the focused text field when it is in that window, else
+/// the keyboard-focused element (`key_focus`) when exposed, else the last
+/// explicit accessibility focus.
 pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let window = current(surface);
     if let Some(field) = crate::text_input::focused(surface)
@@ -1056,12 +1058,37 @@ pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     {
         return Some(field);
     }
+    if let Some(view) = crate::key_focus::focused(surface)
+        && crate::window::root_of(surface, &view) == window
+        && let Ok(Some(exposed)) = exposed(&view)
+    {
+        return Some(exposed);
+    }
     let key = (surface.key(), window);
     let id = STATES.with_borrow(|s| s.get(&key).and_then(|s| s.focus))?;
     let view = surface.view(id)?;
     match exposed(&view) {
         Ok(Some(e)) => Some(e),
         _ => None,
+    }
+}
+
+/// The surface's locale or writing direction changed: drops cached
+/// accessibility trees and schedules a refresh while an assistive client
+/// is attached.
+pub(crate) fn locale_changed(surface: &Surface) {
+    crate::view::bump_a11y_epoch();
+    let key = surface.key();
+    STATES.with_borrow_mut(|states| {
+        for ((surface_key, _), state) in states.iter_mut() {
+            if *surface_key == key {
+                state.cached_built = None;
+            }
+        }
+    });
+    if active(surface) {
+        surface.invalidate();
+        crate::window::invalidate_all(surface);
     }
 }
 

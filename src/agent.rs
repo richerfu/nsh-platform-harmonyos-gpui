@@ -53,6 +53,11 @@ pub(crate) struct GpuiNative {
     target: AtomicU32,
     /// The last primary press, which the next one may follow.
     last_click: Mutex<Option<Click>>,
+    /// Modifier keys held down via [`Native::hold_keys`].
+    held_modifiers: Mutex<Modifiers>,
+    /// Active drag held open by [`Native::drag_and_hold`] until [`Native::drop_at`]:
+    /// `(last_point, clicks, touch)`.
+    dragging: Mutex<Option<(Point<Points>, u32, bool)>>,
 }
 
 /// A primary press: where and when, and its place in a run of clicks.
@@ -108,7 +113,20 @@ impl GpuiNative {
             key,
             target: AtomicU32::new(ROOT_ID),
             last_click: Mutex::new(None),
+            held_modifiers: Mutex::new(Modifiers::default()),
+            dragging: Mutex::new(None),
         }
+    }
+
+    fn held_modifiers(&self) -> Modifiers {
+        *self
+            .held_modifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_mobile(&self) -> bool {
+        !self.mouse()
     }
 
     /// The click count of a primary press at `at` now ([`next_click`]).
@@ -281,25 +299,35 @@ impl GpuiNative {
         self.on_main(move |view, _, _| f(&view.surface().clone()))
     }
 
-    /// A press or release of the mouse's `button` at `at`, or a move to it
-    /// with `button` held when `held`; a press first focuses the window's
-    /// view, as a real one does ([`crate::events`]).
-    fn mouse(&self, kind: PointerKind, at: Point<Points>, button: u8, held: bool, clicks: u32) {
+    /// A press or release of `button` at `at`, or a move to it with `button`
+    /// held when `held`; `touch` chooses a touch pointer (`pointer: 2`) on
+    /// mobile Phone/Pad targets rather than a mouse (`pointer: 1`).
+    fn pointer_event(
+        &self,
+        kind: PointerKind,
+        at: Point<Points>,
+        button: u8,
+        held: bool,
+        clicks: u32,
+        touch: bool,
+    ) {
         let (x, y) = (at.x.0, at.y.0);
+        let modifiers = self.held_modifiers();
         let event = move |surface: &Surface| PointerEvent {
             kind,
             x,
             y,
             button,
-            pointer: 1,
-            touch: false,
+            pointer: if touch { 2 } else { 1 },
+            touch,
             pen: false,
             time: surface.clock(),
-            modifiers: Modifiers::default(),
+            modifiers,
             clicks,
             pressed_button: held.then_some(button),
         };
         let down = kind == PointerKind::Down;
+        let clear_touch_hover = touch && matches!(kind, PointerKind::Up | PointerKind::Cancel);
         let target = self.target();
         if target != ROOT_ID {
             self.in_app(move |surface, cx| {
@@ -308,14 +336,14 @@ impl GpuiNative {
                         if crate::window::blocked(surface, Some(target), cx) {
                             return;
                         }
-                        // A press activates the window it is in (in a
-                        // background app: it gets the keyboard, the app
-                        // stays inactive).
                         if !crate::window::is_active(window, cx) {
                             crate::window::focus_window(window, cx);
                         }
                     }
                     crate::input::pointer(surface, event(surface));
+                    if clear_touch_hover {
+                        crate::input::clear_hover(surface, modifiers);
+                    }
                 });
             });
             return;
@@ -326,9 +354,6 @@ impl GpuiNative {
                 if crate::window::blocked(&surface, None, cx) {
                     return;
                 }
-                // A press activates the window it is in, as a real one does
-                // (in a background app: it gets the keyboard, the app stays
-                // inactive).
                 if !crate::window::is_active(window, cx) {
                     crate::window::focus_window(window, cx);
                 }
@@ -338,10 +363,13 @@ impl GpuiNative {
                 }
             }
             crate::input::pointer(&surface, event(&surface));
+            if clear_touch_hover {
+                crate::input::clear_hover(&surface, modifiers);
+            }
         });
     }
 
-    fn click(&self, at: Point<Points>, hold: Duration, button: u8) {
+    fn click(&self, at: Point<Points>, hold: Duration, button: u8, touch: bool) {
         // Quick primary presses in a row are a double or triple click; a
         // held one (a long press) or another button starts none.
         let clicks = if button == 0 && hold <= CLICK {
@@ -350,9 +378,9 @@ impl GpuiNative {
             self.forget_click();
             1
         };
-        self.mouse(PointerKind::Down, at, button, false, clicks);
+        self.pointer_event(PointerKind::Down, at, button, false, clicks, touch);
         std::thread::sleep(hold);
-        self.mouse(PointerKind::Up, at, button, false, clicks);
+        self.pointer_event(PointerKind::Up, at, button, false, clicks, touch);
     }
 }
 
@@ -402,11 +430,11 @@ impl Native for GpuiNative {
     }
 
     fn press(&self, at: Point<Points>) {
-        self.click(at, CLICK, 0);
+        self.click(at, CLICK, 0, self.is_mobile());
     }
 
     fn long_press(&self, at: Point<Points>, hold: Duration) {
-        self.click(at, hold, 0);
+        self.click(at, hold, 0, self.is_mobile());
     }
 
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
@@ -415,6 +443,7 @@ impl Native for GpuiNative {
         // A precise touchpad's events, a frame apart, adding up to it.
         let n = (dx.abs().max(dy.abs()) / SCROLL_STEP).ceil().max(1.0) as u32;
         let target = self.target();
+        let modifiers = self.held_modifiers();
         for _ in 0..n {
             let wheel = move |surface: &Rc<Surface>| {
                 crate::input::wheel(
@@ -425,7 +454,7 @@ impl Native for GpuiNative {
                         dx: dx / n as f32,
                         dy: dy / n as f32,
                         precise: true,
-                        modifiers: Modifiers::default(),
+                        modifiers,
                         time: surface.clock(),
                     },
                 );
@@ -441,6 +470,36 @@ impl Native for GpuiNative {
         }
     }
 
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (at.x.0, at.y.0);
+        let (dx, dy) = (delta.x.0, delta.y.0);
+        let target = self.target();
+        let modifiers = self.held_modifiers();
+        let send = move |surface: &Rc<Surface>| {
+            crate::input::wheel(
+                surface,
+                WheelEvent {
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    precise: false,
+                    modifiers,
+                    time: surface.clock(),
+                },
+            );
+        };
+        if target == ROOT_ID {
+            self.with_surface(send)
+                .ok_or_else(|| "the window is gone".to_owned())
+        } else {
+            self.in_app(move |surface, cx| {
+                crate::window::act_in(surface, target, false, cx, |s, _, _| send(s));
+            })
+            .ok_or_else(|| "the window is gone".to_owned())
+        }
+    }
+
     fn drag(
         &self,
         from: Point<Points>,
@@ -448,20 +507,80 @@ impl Native for GpuiNative {
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
         nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        self.mouse(PointerKind::Move, from, 0, false, 1);
+        let touch = self.is_mobile();
+        if !touch {
+            self.pointer_event(PointerKind::Move, from, 0, false, 1, false);
+        }
         // A drag's press counts as a click does (the macOS target's):
         // two drags that do not move in a row double click.
         let clicks = self.click_count(from);
-        self.mouse(PointerKind::Down, from, 0, false, clicks);
+        self.pointer_event(PointerKind::Down, from, 0, false, clicks, touch);
         std::thread::sleep(nsh_testing::agent::LANDING);
         let mut last = from;
         for at in nsh_testing::agent::drag_path(from, to) {
             std::thread::sleep(FRAME);
-            self.mouse(PointerKind::Move, at, 0, true, clicks);
+            self.pointer_event(PointerKind::Move, at, 0, true, clicks, touch);
             last = at;
         }
-        self.mouse(PointerKind::Up, last, 0, false, clicks);
+        self.pointer_event(PointerKind::Up, last, 0, false, clicks, touch);
         Ok(())
+    }
+
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("dragAndHold", options)?;
+        let touch = self.is_mobile();
+        if !touch {
+            self.pointer_event(PointerKind::Move, from, 0, false, 1, false);
+        }
+        let clicks = self.click_count(from);
+        self.pointer_event(PointerKind::Down, from, 0, false, clicks, touch);
+        std::thread::sleep(nsh_testing::agent::LANDING);
+        let mut last = from;
+        for at in nsh_testing::agent::drag_path(from, to) {
+            std::thread::sleep(FRAME);
+            self.pointer_event(PointerKind::Move, at, 0, true, clicks, touch);
+            last = at;
+        }
+        *self.dragging.lock().unwrap_or_else(|e| e.into_inner()) = Some((last, clicks, touch));
+        Ok(())
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        let held = self
+            .dragging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let (last, clicks, touch) = held.unwrap_or((at, 1, self.is_mobile()));
+        if (at.x.0 - last.x.0).abs() > 0.01 || (at.y.0 - last.y.0).abs() > 0.01 {
+            self.pointer_event(PointerKind::Move, at, 0, true, clicks, touch);
+        }
+        self.pointer_event(PointerKind::Up, at, 0, false, clicks, touch);
+        Ok(())
+    }
+
+    fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
+        let paths: Vec<std::path::PathBuf> =
+            uris.iter().filter_map(|uri| decode_file_url(uri)).collect();
+        let (x, y) = (at.x.0, at.y.0);
+        let target = self.target();
+        let drop = move |surface: &Rc<Surface>| {
+            crate::file_drop::perform(surface, x, y, &paths);
+        };
+        if target == ROOT_ID {
+            self.with_surface(drop)
+                .ok_or_else(|| "the window is gone".to_owned())
+        } else {
+            self.in_app(move |surface, cx| {
+                crate::window::act_in(surface, target, false, cx, |s, _, _| drop(s));
+            })
+            .ok_or_else(|| "the window is gone".to_owned())
+        }
     }
 
     fn type_text(&self, text: &str) {
@@ -473,7 +592,13 @@ impl Native for GpuiNative {
     fn try_type_text(&self, text: &str) -> Result<(), String> {
         for ch in text.chars() {
             self.edit_in_focus(move |surface| {
-                crate::text_input::char_input(surface, ch.encode_utf8(&mut [0; 4]));
+                let mut buf = [0; 4];
+                let s = ch.encode_utf8(&mut buf);
+                if crate::system::dialog_ime::active(surface) {
+                    crate::system::dialog_ime::char_input(surface, s);
+                } else {
+                    crate::text_input::char_input(surface, s);
+                }
             })?;
         }
         Ok(())
@@ -503,12 +628,77 @@ impl Native for GpuiNative {
     }
 
     fn mouse(&self) -> bool {
+        self.with_surface(|surface| surface.environment.get().desktop())
+            .unwrap_or(true)
+    }
+
+    fn plugs_mouse(&self) -> bool {
         true
     }
 
     fn focused(&self) -> Option<NodeId> {
-        self.in_app(|surface, _| crate::text_input::focused(surface).map(|view| view.id()))
-            .flatten()
+        self.in_app(|surface, _| {
+            crate::text_input::focused(surface)
+                .or_else(|| {
+                    crate::key_focus::focused(surface).filter(crate::key_focus::wants_text_input)
+                })
+                .map(|view| view.id())
+        })
+        .flatten()
+    }
+
+    fn compose(&self, text: &str) -> Result<(), String> {
+        let text = text.to_owned();
+        let (done, result) = std::sync::mpsc::channel();
+        self.edit_in_focus(move |surface| {
+            let outcome = if crate::system::dialog_ime::active(surface) {
+                crate::system::dialog_ime::replace_and_mark_text_in_range(
+                    surface, None, &text, None,
+                );
+                Ok(())
+            } else if crate::text_input::focused(surface).is_some() {
+                crate::text_input::ime::replace_and_mark_text_in_range(surface, None, &text, None);
+                Ok(())
+            } else if crate::key_focus::wants_text(surface) {
+                crate::key_focus::ime::replace_and_mark_text_in_range(surface, None, &text, None);
+                Ok(())
+            } else {
+                Err("no focused input to compose in".to_owned())
+            };
+            let _ = done.send(outcome);
+        })?;
+        result
+            .try_recv()
+            .unwrap_or_else(|_| Err("the focused window did not take the composition".into()))
+    }
+
+    fn hold_keys(&self, keys: &str, down: bool) -> Result<(), String> {
+        let updated = {
+            let mut held = self
+                .held_modifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut next = *held;
+            for name in keys.split('+') {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "mod" | "ctrl" | "control" => next.ctrl = down,
+                    "alt" | "option" => next.alt = down,
+                    "shift" => next.shift = down,
+                    "meta" | "cmd" | "command" | "super" => next.meta = down,
+                    other => {
+                        return Err(format!(
+                            "`{other}` is no modifier key: mod, shift, alt, ctrl or meta"
+                        ));
+                    }
+                }
+            }
+            *held = next;
+            next
+        };
+        self.with_surface(move |surface| {
+            crate::input::modifiers_changed(surface, updated);
+        })
+        .ok_or_else(|| "the window is gone".to_owned())
     }
 
     fn paste(&self, content: &nsh_core::PasteEvent) -> Result<(), String> {
@@ -526,8 +716,20 @@ impl Native for GpuiNative {
     }
 
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
-        // The secondary button.
-        self.click(at, CLICK, 1);
+        // The secondary button (plugged mouse).
+        self.click(at, CLICK, 1, false);
+        Ok(())
+    }
+
+    fn press_button(&self, at: Point<Points>, button: nsh_core::MouseButton) -> Result<(), String> {
+        let code = match button {
+            nsh_core::MouseButton::Left => 0,
+            nsh_core::MouseButton::Right => 1,
+            nsh_core::MouseButton::Middle => 2,
+            nsh_core::MouseButton::Back => 3,
+            nsh_core::MouseButton::Forward => 4,
+        };
+        self.click(at, CLICK, code, false);
         Ok(())
     }
 
@@ -543,7 +745,7 @@ impl Native for GpuiNative {
     }
 
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
-        self.mouse(PointerKind::Move, at, 0, false, 1);
+        self.pointer_event(PointerKind::Move, at, 0, false, 1, false);
         Ok(())
     }
 
@@ -598,12 +800,16 @@ impl Native for GpuiNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // The mouse's back button goes back from wherever the focus is
-        // ([`crate::input`]), as in browsers.
-        let middle = self.viewport();
-        let at = point(Points(middle.width.0 / 2.0), Points(middle.height.0 / 2.0));
-        self.click(at, CLICK, 3);
-        Ok(())
+        let target = self.target();
+        self.in_app(move |surface, _| {
+            let root = if target != ROOT_ID {
+                Some(target)
+            } else {
+                crate::window::active_back_root(surface)
+            };
+            crate::ohos::dispatch_back(surface, root);
+        })
+        .ok_or_else(|| "the window is gone".to_owned())
     }
 
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String> {
@@ -612,7 +818,7 @@ impl Native for GpuiNative {
         let (x, y) = self
             .with_surface(move |surface| crate::system::dialog_point(surface, button.as_deref()))
             .unwrap_or_else(|| Err("the window is gone".into()))?;
-        self.click(point(Points(x), Points(y)), CLICK, 0);
+        self.click(point(Points(x), Points(y)), CLICK, 0, self.is_mobile());
         Ok(())
     }
 
@@ -648,6 +854,14 @@ impl Native for GpuiNative {
             let app = surface.ability.clone()?;
             cx.spawn(async move |cx| {
                 let result = async {
+                    // Let local (asset/file/data) decoded images settle before
+                    // waiting for the final drawn frame.
+                    for _ in 0..50 {
+                        if !cx.update(|_| crate::image::has_pending_local_loads()) {
+                            break;
+                        }
+                        synth::sleep(cx, 10).await;
+                    }
                     anyhow::ensure!(synth::drawn(handle, cx).await, "the window closed");
                     let client = openharmony_ability_plugin_window::WindowClient::new(&app)?;
                     let mut platform = None;
@@ -706,7 +920,53 @@ impl Native for GpuiNative {
     }
 
     fn quit(&self) {
-        self.on_main(|_, window, _| window.remove_window());
+        // In an attached single-Ability HarmonyOS session, removing the main
+        // window tears down the Ability's XComponent and breaks subsequent
+        // multi-file test sessions; stop the app surface cleanly instead.
+        self.on_main(|view, window, _| {
+            if view.surface().ability.is_some() {
+                view.surface().stop();
+            } else {
+                window.remove_window();
+            }
+        });
+    }
+}
+
+/// Converts a `file://` URL (or bare absolute path) into a local `PathBuf`.
+fn decode_file_url(uri: &str) -> Option<std::path::PathBuf> {
+    let raw = if let Some(rest) = uri.strip_prefix("file://localhost/") {
+        format!("/{rest}")
+    } else if let Some(rest) = uri.strip_prefix("file://") {
+        rest.to_owned()
+    } else {
+        uri.to_owned()
+    };
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let path = std::path::PathBuf::from(String::from_utf8(out).ok()?);
+    path.is_absolute().then_some(path)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

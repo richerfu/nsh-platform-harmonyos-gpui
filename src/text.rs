@@ -97,12 +97,21 @@ const UI_FAMILIES: &[&str] = &["HarmonyOS Sans", "HarmonyOS Sans SC", "Noto Sans
 /// Prefer HarmonyOS's text fonts before the color emoji fallback.
 const TEXT_FALLBACKS: &[&str] = &["Noto Sans Symbols 2", "Noto Sans Symbols"];
 const TEXT_SYMBOLS: &[&str] = &["HarmonyOS Sans", "Noto Sans CJK SC", "Noto Sans Mono"];
-pub(crate) const MONOSPACE: &[&str] = &["Noto Sans Mono", "DejaVu Sans Mono"];
+pub(crate) const MONOSPACE: &[&str] =
+    &["HarmonyOS Sans Mono", "Noto Sans Mono", "DejaVu Sans Mono"];
+
+/// Triggers `gpui-ohos`'s lazy system font scan (`ensure_system_fonts_loaded`)
+/// before calling `all_font_names()`, which otherwise returns an empty list on
+/// cold start.
+fn ensure_system_fonts(system: &TextSystem) {
+    let _ = system.resolve_font(&gpui::font(SYSTEM_UI));
+}
 
 /// The first installed of [`MONOSPACE`] (GPUI resolves exact family
 /// names only, no generic `monospace`). Only the dev overlay needs it.
 #[cfg(feature = "dev")]
 pub(crate) fn monospace_family(system: &TextSystem) -> Option<SharedString> {
+    ensure_system_fonts(system);
     let installed = system.all_font_names();
     MONOSPACE
         .iter()
@@ -205,6 +214,7 @@ pub(crate) fn ui_family_for(system: &TextSystem) -> SharedString {
     match &*current {
         Some((g, family)) if *g == generation => SharedString::from(family.to_string()),
         _ => {
+            ensure_system_fonts(system);
             let installed: FxHashMap<String, String> = system
                 .all_font_names()
                 .into_iter()
@@ -364,6 +374,7 @@ impl GpuiTextEngine {
         let generation = FONT_GENERATION.load(Ordering::Acquire);
         let mut fonts = self.fonts.borrow_mut();
         if fonts.generation != generation {
+            ensure_system_fonts(&self.system);
             let mut installed: FxHashMap<String, String> = self
                 .system
                 .all_font_names()
@@ -1454,6 +1465,15 @@ impl TextEngine for GpuiTextEngine {
         Size::new(Points(width.ceil()), Points(height.ceil()))
     }
 
+    fn measure_advance(&self, p: &Prepared) -> Points {
+        let mut width = 0.0f32;
+        p.break_lines(f32::INFINITY, |line| {
+            width = width.max(line.width + line.indent);
+            true
+        });
+        Points(width)
+    }
+
     fn first_baseline(&self, p: &Prepared, width: Points) -> Option<Points> {
         // Typeset at the size it measures `width` wide, as the text is laid
         // out: its first line's baseline.
@@ -2385,7 +2405,7 @@ type Placed = (f32, f32, FontId, GlyphId, f32, Option<gpui::Hsla>);
 /// transform turns, flips, skews or projects them, which fills the outlines of
 /// those whose font's file gives them as paths ([`fill_outlines`]).
 fn paint_glyphs(cx: &mut DrawCx<'_>, glyphs: Vec<Placed>) {
-    let glyphs = if cx.unflipped() {
+    let glyphs = if cx.unflipped() && !cx.has_poly_clip() {
         glyphs
     } else {
         fill_outlines(cx, glyphs)
@@ -2626,12 +2646,24 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     };
     // An animated color, or a transition of the text's color, over the
     // runs' own.
-    let animated = clip_fill(state).or_else(|| {
-        state
-            .anim
-            .color
-            .or_else(|| state.live.as_ref()?.text_color())
-    });
+    let clip_bg = cx.text_clip_bg().cloned();
+    let clip_fallback = clip_bg
+        .as_ref()
+        .and_then(clip_fill_from)
+        .or_else(|| clip_fill(state));
+    let mut painted_gradient_text = false;
+    if let Some(bg) = clip_bg.as_ref() {
+        painted_gradient_text = paint_gradient_text(cx, bg, text, layout, (ox, oy));
+    }
+    let animated = (!painted_gradient_text)
+        .then_some(clip_fallback)
+        .flatten()
+        .or_else(|| {
+            state
+                .anim
+                .color
+                .or_else(|| state.live.as_ref()?.text_color())
+        });
     let mut glyphs = Vec::with_capacity(layout.glyphs.len());
     for g in layout.shown_glyphs(text) {
         let color = if g.emoji {
@@ -2649,10 +2681,255 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     decorate(cx, text, layout, ox, oy, animated);
 }
 
+/// Fills the glyphs of `layout` with the background color and gradients of
+/// `bg` (`backgroundClip: "text"`, either on this text view or inherited from
+/// an ancestor container). Returns `true` when outlines were available and
+/// painted; `false` while system fonts are still loading so the caller falls
+/// back to a solid stop color on the very first frame.
+fn paint_gradient_text(
+    cx: &mut DrawCx<'_>,
+    bg: &crate::render::TextClipBg,
+    text: &AttributedText,
+    layout: &GpuiLayout,
+    (ox, oy): (f32, f32),
+) -> bool {
+    use std::hash::Hasher as _;
+
+    let color_fn = |c: Color| {
+        let rgba = gpui::Rgba::from(cx.color(c));
+        [rgba.r, rgba.g, rgba.b, rgba.a]
+    };
+    let sampler = crate::decor::gradient::BackgroundSampler::new(
+        bg.background,
+        &bg.gradients,
+        bg.size.0,
+        bg.size.1,
+        color_fn,
+    );
+    if sampler.is_empty() {
+        return false;
+    }
+
+    let system = cx.app.text_system().clone();
+    let px_per_pt = (cx.scale * cx.transform_scale()).max(0.01);
+    let mut outlines: Vec<(f32, f32, f32, sk::Path, u16, FontId, GlyphId)> = Vec::new();
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any_non_emoji = false;
+    for g in layout.shown_glyphs(text) {
+        if g.emoji {
+            continue;
+        }
+        any_non_emoji = true;
+        let Some((outline, upem)) = crate::canvas::glyph_outline(&system, g.font, g.id.0 as u16)
+        else {
+            return false;
+        };
+        let k = g.size / upem.max(1) as f32;
+        let b = outline.bounds();
+        let gx = ox + g.x;
+        let gy = oy + g.y;
+        for (lx, ly) in [
+            (gx + b.left() * k, gy - b.top() * k),
+            (gx + b.right() * k, gy - b.top() * k),
+            (gx + b.right() * k, gy - b.bottom() * k),
+            (gx + b.left() * k, gy - b.bottom() * k),
+        ] {
+            let p = cx.map(lx, ly);
+            let (wx, wy) = (f32::from(p.x), f32::from(p.y));
+            min_x = min_x.min(wx);
+            min_y = min_y.min(wy);
+            max_x = max_x.max(wx);
+            max_y = max_y.max(wy);
+        }
+        outlines.push((gx, gy, g.size, outline, upem, g.font, g.id));
+    }
+    if !any_non_emoji || outlines.is_empty() || !min_x.is_finite() {
+        return false;
+    }
+    // Pad by 1 logical point for antialiasing fringes.
+    let pad = 1.0f32;
+    let bx = (min_x - pad).floor();
+    let by = (min_y - pad).floor();
+    let bw = (max_x + pad - bx).ceil().max(1.0);
+    let bh = (max_y + pad - by).ceil().max(1.0);
+    const MAX_TEX: f32 = 1024.0;
+    let scale = (cx.scale).min(MAX_TEX / bw).min(MAX_TEX / bh).max(0.01);
+    let pw = (bw * scale).ceil().clamp(1.0, MAX_TEX) as u32;
+    let ph = (bh * scale).ceil().clamp(1.0, MAX_TEX) as u32;
+    let placed = crate::render::bounds(bx, by, bw, bh);
+    let poly_clips = cx.poly_clips().to_vec();
+
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write_u8(0x47); // tag: gradient text
+    hasher.write_u32(pw);
+    hasher.write_u32(ph);
+    for v in [bx, by, bw, bh] {
+        hasher.write_u32(v.to_bits());
+    }
+    for row in &cx.transform.m {
+        for v in row {
+            hasher.write_u32(v.to_bits());
+        }
+    }
+    for row in &bg.world.m {
+        for v in row {
+            hasher.write_u32(v.to_bits());
+        }
+    }
+    sampler.hash_into(&mut hasher);
+    hasher.write_usize(outlines.len());
+    for &(gx, gy, size, _, _, font, id) in &outlines {
+        hasher.write_u32(gx.to_bits());
+        hasher.write_u32(gy.to_bits());
+        hasher.write_u32(size.to_bits());
+        hasher.write_usize(font.0);
+        hasher.write_u32(id.0);
+    }
+    crate::decor::gradient::hash_poly_clips(&mut hasher, placed, &poly_clips);
+    let key = hasher.finish();
+
+    let world = cx.transform;
+    let bg_world = bg.world;
+    let sx = pw as f32 / bw;
+    let sy = ph as f32 / bh;
+    let Some(image) = crate::decor::gradient::cached_image(cx, key, || {
+        let mut mask = sk::Mask::new(pw, ph)?;
+        let mut pb = sk::PathBuilder::new();
+        let mut contours = Vec::new();
+        for (gx, gy, size, outline, upem, _, _) in &outlines {
+            let k = *size / (*upem).max(1) as f32;
+            contours.clear();
+            flatten(
+                outline,
+                |ux, uy| (*gx + ux * k, *gy - uy * k),
+                px_per_pt,
+                &mut contours,
+            );
+            for contour in &contours {
+                let mut first = true;
+                for &(lx, ly) in contour {
+                    let (wx, wy) = world.map(lx, ly).unwrap_or((lx, ly));
+                    let mx = (wx - bx) * sx;
+                    let my = (wy - by) * sy;
+                    if first {
+                        pb.move_to(mx, my);
+                        first = false;
+                    } else {
+                        pb.line_to(mx, my);
+                    }
+                }
+                pb.close();
+            }
+        }
+        let path = pb.finish()?;
+        mask.fill_path(
+            &path,
+            sk::FillRule::Winding,
+            true,
+            sk::Transform::identity(),
+        );
+        let mask_data = mask.data();
+        let mut buf = vec![0u8; pw as usize * ph as usize * 4];
+        for row in 0..ph as usize {
+            let wy = by + (row as f32 + 0.5) / sy;
+            for col in 0..pw as usize {
+                let cov = mask_data[row * pw as usize + col];
+                if cov == 0 {
+                    continue;
+                }
+                let wx = bx + (col as f32 + 0.5) / sx;
+                let local = bg_world.unproject(wx, wy).unwrap_or((wx, wy));
+                let px = crate::decor::gradient::bgra_with_mask(sampler.sample(local), cov);
+                buf[(row * pw as usize + col) * 4..][..4].copy_from_slice(&px);
+            }
+        }
+        if !poly_clips.is_empty() {
+            crate::decor::gradient::apply_poly_mask(&mut buf, (pw, ph), placed, &poly_clips);
+        }
+        let rgba = image::RgbaImage::from_raw(pw, ph, buf)?;
+        Some(gpui::RenderImage::new(vec![image::Frame::new(rgba)]))
+    }) else {
+        return false;
+    };
+    let (visible, radii) = cx.clip_rounded(placed, gpui::Corners::default());
+    cx.paint(|window, _| {
+        if let Err(err) = window.paint_image(visible, placed, radii, image, 0, false) {
+            log::debug!("text: gradient text not drawn: {err}");
+        }
+    });
+    true
+}
+
+/// Rasterizes a text view's glyphs into an offscreen `tiny-skia` pixmap (used
+/// by offscreen shader subtree snapshots).
+pub(crate) fn snapshot_text(
+    state: &ViewState,
+    system: &TextSystem,
+    pixmap: &mut sk::PixmapMut<'_>,
+    transform: sk::Transform,
+    opacity: f32,
+    mask: Option<&sk::Mask>,
+) {
+    let Some(drawn) = &state.text else { return };
+    let Some(layout) = drawn.layout.downcast::<GpuiLayout>() else {
+        return;
+    };
+    let text = &drawn.text;
+    let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    let default = ResolvedTextStyle::default();
+    let style = |index: u32| {
+        text.spans
+            .get(span_at(&text.spans, index))
+            .map_or(&default, |s| &s.style)
+    };
+    let animated = clip_fill(state).or_else(|| {
+        state
+            .anim
+            .color
+            .or_else(|| state.live.as_ref()?.text_color())
+    });
+    for g in layout.shown_glyphs(text) {
+        if g.emoji {
+            continue;
+        }
+        let c = animated.unwrap_or(style(g.style).color);
+        if c.0 & 0xff == 0 {
+            continue;
+        }
+        let Some((outline, upem)) = crate::canvas::glyph_outline(system, g.font, g.id.0 as u16)
+        else {
+            continue;
+        };
+        let k = g.size / upem.max(1) as f32;
+        let glyph_xform =
+            transform.pre_concat(sk::Transform::from_row(k, 0.0, 0.0, -k, ox + g.x, oy + g.y));
+        let (r, g_c, b, a) = c.to_f64();
+        let mut paint = sk::Paint::default();
+        paint.set_color_rgba8(
+            (r * 255.0).round() as u8,
+            (g_c * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+            (a as f32 * opacity * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        paint.anti_alias = true;
+        pixmap.fill_path(&outline, &paint, sk::FillRule::Winding, glyph_xform, mask);
+    }
+}
+
+/// First visible color of a [`crate::render::TextClipBg`], used as a solid
+/// fallback while system glyph outlines are loading.
+fn clip_fill_from(bg: &crate::render::TextClipBg) -> Option<Color> {
+    bg.gradients
+        .first()
+        .and_then(|g| g.stops.iter().map(|s| s.color).find(|c| c.0 & 0xff != 0))
+        .or_else(|| Some(bg.background).filter(|c| !c.is_transparent()))
+}
+
 /// The color of text whose background is clipped to it
-/// (`backgroundClip: "text"`). GPUI cannot fill glyphs with a gradient, so
-/// the text takes the first visible stop of the top gradient, else the
-/// background color; `None` when the flag is off or nothing is visible.
+/// (`backgroundClip: "text"`), used as fallback while outlines load.
 fn clip_fill(state: &ViewState) -> Option<Color> {
     let e = state.style.effects.as_deref()?;
     if !e.background_clip_text {

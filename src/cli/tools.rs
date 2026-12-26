@@ -163,16 +163,13 @@ impl Device {
         Ok(target)
     }
 
-    pub(super) fn start(&self, bundle: &str) -> Result<()> {
-        let text = self.execute(self.command().args([
-            "shell",
-            "aa",
-            "start",
-            "-a",
-            "EntryAbility",
-            "-b",
-            bundle,
-        ]))?;
+    pub(super) fn start(&self, bundle: &str, dev_url: Option<&str>) -> Result<()> {
+        let mut command = self.command();
+        command.args(["shell", "aa", "start", "-a", "EntryAbility", "-b", bundle]);
+        if let Some(url) = dev_url {
+            command.args(["--ps", "nsh.devUrl", url]);
+        }
+        let text = self.execute(&mut command)?;
         ensure!(text.contains("success"), "Ability failed to start: {text}");
         Ok(())
     }
@@ -197,15 +194,54 @@ impl Device {
         ))
     }
 
+    fn clear_forward(&self, remote: &str, local: &str) {
+        let _ = self.command().args(["fport", "rm", remote, local]).output();
+        if let Ok(output) = self.command().args(["fport", "ls"]).output()
+            && output.status.success()
+        {
+            let listing = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for (stale_remote, stale_local) in parse_reverse_forwards_for_remote(&listing, remote) {
+                let _ = self
+                    .command()
+                    .args(["fport", "rm", &stale_remote, &stale_local])
+                    .output();
+            }
+        }
+    }
+
     pub(super) fn forward(&self, device: u16, host: u16) -> Result<Forward> {
         let remote = format!("tcp:{device}");
         let local = format!("tcp:{host}");
+        self.clear_forward(&remote, &local);
         let forward = self.execute(self.command().args(["rport", &remote, &local]))?;
         if !forward.contains("result:OK") && !forward.to_ascii_lowercase().contains("success") {
             bail!("Could not forward the development server: {forward}");
         }
         Ok(Forward(self.clone(), remote, local))
     }
+}
+
+fn parse_reverse_forwards_for_remote(fport_ls_output: &str, remote: &str) -> Vec<(String, String)> {
+    let mut matches = Vec::new();
+    for line in fport_ls_output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(rev_idx) = tokens.iter().position(|&token| token == "[Reverse]") else {
+            continue;
+        };
+        if rev_idx < 2 {
+            continue;
+        }
+        let line_remote = tokens[rev_idx - 2];
+        let line_local = tokens[rev_idx - 1];
+        if line_remote.starts_with("tcp:") && line_remote == remote {
+            matches.push((line_remote.to_owned(), line_local.to_owned()));
+        }
+    }
+    matches
 }
 
 // Remove only the reverse mapping created by this invocation.
@@ -228,7 +264,7 @@ pub(crate) fn run(
     release: bool,
 ) -> Result<()> {
     let Some(port) = port else {
-        return target.start(bundle);
+        return target.start(bundle, None);
     };
     let _forward = target.forward(port, port)?;
     let mut server = Command::new(env::var_os("NSH").unwrap_or_else(|| "nsh".into()));
@@ -245,7 +281,8 @@ pub(crate) fn run(
     let signal = Arc::clone(&stopping);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     let mut server = server.spawn().context("starting nsh dev --server-only")?;
-    if let Err(error) = target.start(bundle) {
+    let dev_url = format!("http://127.0.0.1:{port}");
+    if let Err(error) = target.start(bundle, Some(&dev_url)) {
         let _ = server.kill();
         let _ = server.wait();
         return Err(error);
@@ -261,5 +298,43 @@ pub(crate) fn run(
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_reverse_forwards_for_remote;
+
+    #[test]
+    fn parse_reverse_forwards_matches_only_reverse_rules_for_remote() {
+        let output = "\
+3QC0124B25000500    tcp:8790 tcp:8790    [Forward]\r\n\
+3QC0124B25000500    tcp:8790 tcp:54321    [Reverse]\r\n\
+3QC0124B25000500    tcp:8791 tcp:8790    [Reverse]\n\
+3QC0124B25000500    localabstract:demo tcp:8790    [Reverse]\n\
+127.0.0.1:5555\ttcp:8790 tcp:54322\t[Reverse]\n\
+3QC0124B25000500    tcp:8790 localabstract:sock    [Reverse]\n\
+";
+        assert_eq!(
+            parse_reverse_forwards_for_remote(output, "tcp:8790"),
+            vec![
+                ("tcp:8790".to_owned(), "tcp:54321".to_owned()),
+                ("tcp:8790".to_owned(), "tcp:54322".to_owned()),
+                ("tcp:8790".to_owned(), "localabstract:sock".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_reverse_forwards_ignores_empty_and_malformed_lines() {
+        let output = "\
+[Empty]\n\
+\n\
+[Fail]Connect failed\n\
+3QC0124B25000500    tcp:8790    [Reverse]\n\
+tcp:8790    [Reverse]\n\
+";
+        assert!(parse_reverse_forwards_for_remote(output, "tcp:8790").is_empty());
+        assert!(parse_reverse_forwards_for_remote("", "tcp:8790").is_empty());
     }
 }

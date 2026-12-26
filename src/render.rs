@@ -37,14 +37,14 @@
 //! images of a rounded card's children follow its corners, though other
 //! content (glyphs, borders) is clipped to its rectangle.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui::{
     App, Bounds, ContentMask, Corners, Edges, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point, Window, point,
     px, size,
 };
-use nsh_core::{ClipPath, Color, CornerRadii, Points};
+use nsh_core::{ClipPath, Color, Gradient, Points, canvas::FillRule};
 
 use crate::{beyond::Drawn, decor::shape, geom::Mat4, surface::Surface, view::NshView};
 
@@ -74,6 +74,33 @@ pub(crate) struct RoundedClip {
     pub(crate) radii: [f32; 4],
 }
 
+/// An arbitrary `ClipPath::Polygon` active on [`DrawCx`] (window coordinates),
+/// with its exact fill rule and pre-decomposed disjoint convex pieces for
+/// concave or self-intersecting polygons.
+#[derive(Clone, Debug)]
+pub(crate) struct PolyClip {
+    /// Original polygon outline in window coordinates.
+    pub(crate) outline: Rc<[shape::Pt]>,
+    /// CSS fill rule (`NonZero` or `EvenOdd`).
+    pub(crate) fill_rule: FillRule,
+    /// Disjoint convex pieces covering `outline` under `fill_rule`.
+    pub(crate) pieces: Rc<[Vec<shape::Pt>]>,
+}
+
+/// Active `backgroundClip: "text"` background pushed by a view and inherited
+/// by its descendant `<Text>` views during painting.
+#[derive(Clone)]
+pub(crate) struct TextClipBg {
+    /// World transform of the view owning `backgroundClip: "text"`.
+    pub(crate) world: Mat4,
+    /// Logical `(width, height)` of the owning view's box.
+    pub(crate) size: (f32, f32),
+    /// Owning view's background color.
+    pub(crate) background: Color,
+    /// Owning view's CSS `backgroundImage` gradients (topmost first).
+    pub(crate) gradients: Arc<[Gradient]>,
+}
+
 /// Saved state of the `push_*` methods of [`DrawCx`].
 #[derive(Clone)]
 struct Saved {
@@ -82,6 +109,8 @@ struct Saved {
     matrix: Option<[f32; 20]>,
     rounded: Option<RoundedClip>,
     clip_polygon: Option<Rc<[shape::Pt]>>,
+    poly_clips: Vec<PolyClip>,
+    text_clip_bg: Option<TextClipBg>,
 }
 
 /// The state of one drawing pass.
@@ -109,6 +138,11 @@ pub(crate) struct DrawCx<'a> {
     /// The clip as a convex polygon (window coordinates) when it is
     /// rounded or not axis-aligned: paths are cut to it.
     clip_polygon: Option<Rc<[shape::Pt]>>,
+    /// Active `ClipPath::Polygon` clips (convex, concave, or `EvenOdd`).
+    poly_clips: Vec<PolyClip>,
+    /// Inherited `backgroundClip: "text"` background, if any ancestor (or this
+    /// view) set it.
+    text_clip_bg: Option<TextClipBg>,
     saved: Vec<Saved>,
     /// Hosted items drawn in this pass, with their window bounds.
     pub(crate) drawn: Drawn,
@@ -141,6 +175,8 @@ impl<'a> DrawCx<'a> {
             matrix: None,
             rounded: None,
             clip_polygon: None,
+            poly_clips: Vec::new(),
+            text_clip_bg: None,
             saved: Vec::new(),
             drawn: Vec::new(),
             measured: None,
@@ -347,10 +383,71 @@ impl<'a> DrawCx<'a> {
         self.clip_polygon = Some(polygon.into());
     }
 
-    /// True when the clip is rounded or not axis-aligned (kept as a
-    /// polygon, [`DrawCx::shows`]).
+    /// Clips what follows to an arbitrary `ClipPath::Polygon` (`points` in
+    /// current coordinates), honoring both convex and concave / `EvenOdd`
+    /// shapes.
+    pub(crate) fn push_clip_path_polygon(&mut self, points: &[shape::Pt], fill_rule: FillRule) {
+        self.save();
+        if points.len() < 3 {
+            self.clip = bounds(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        let mapped: Vec<shape::Pt> = points.iter().map(|&p| self.map_pt(p)).collect();
+        let (min_x, min_y, max_x, max_y) = mapped.iter().fold(
+            (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ),
+            |(lx, ly, rx, ry), &(x, y)| (lx.min(x), ly.min(y), rx.max(x), ry.max(y)),
+        );
+        let bbox = bounds(
+            min_x,
+            min_y,
+            (max_x - min_x).max(0.0),
+            (max_y - min_y).max(0.0),
+        );
+        self.clip = self.clip.intersect(&bbox);
+        self.rounded = None;
+        let pieces = crate::clip_poly::decompose_to_convex(&mapped, fill_rule);
+        if pieces.is_empty() {
+            self.clip = bounds(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        self.poly_clips.push(PolyClip {
+            outline: mapped.into(),
+            fill_rule,
+            pieces: pieces.into(),
+        });
+    }
+
+    /// True when one or more `ClipPath::Polygon` clips are active.
+    pub(crate) fn has_poly_clip(&self) -> bool {
+        !self.poly_clips.is_empty()
+    }
+
+    /// Active `ClipPath::Polygon` clips (window coordinates).
+    pub(crate) fn poly_clips(&self) -> &[PolyClip] {
+        &self.poly_clips
+    }
+
+    /// Pushes a `backgroundClip: "text"` background for this view and its
+    /// descendant text views.
+    pub(crate) fn push_text_clip_bg(&mut self, bg: TextClipBg) {
+        self.save();
+        self.text_clip_bg = Some(bg);
+    }
+
+    /// Active `backgroundClip: "text"` background, if any.
+    pub(crate) fn text_clip_bg(&self) -> Option<&TextClipBg> {
+        self.text_clip_bg.as_ref()
+    }
+
+    /// True when the clip is rounded, polygonal, or not axis-aligned (kept as
+    /// a polygon, [`DrawCx::shows`]).
     pub(crate) fn has_clip_polygon(&self) -> bool {
-        self.clip_polygon.is_some()
+        self.clip_polygon.is_some() || !self.poly_clips.is_empty()
     }
 
     /// The clip polygon (window coordinates, convex), when the clip is
@@ -363,9 +460,15 @@ impl<'a> DrawCx<'a> {
     /// there is none): what GPUI cannot cut to it (glyphs) is shown or not
     /// whole by such a point.
     pub(crate) fn shows(&self, x: f32, y: f32) -> bool {
-        self.clip_polygon
+        let convex_ok = self
+            .clip_polygon
             .as_ref()
-            .is_none_or(|p| p.len() < 3 || shape::contains(p, (x, y)))
+            .is_none_or(|p| p.len() < 3 || shape::contains(p, (x, y)));
+        convex_ok
+            && self
+                .poly_clips
+                .iter()
+                .all(|pc| crate::clip_poly::point_in_polygon(&pc.outline, pc.fill_rule, (x, y)))
     }
 
     /// `bounds` with corner `radii` (window coordinates) as the innermost
@@ -390,6 +493,8 @@ impl<'a> DrawCx<'a> {
             matrix: self.matrix,
             rounded: self.rounded,
             clip_polygon: self.clip_polygon.clone(),
+            poly_clips: self.poly_clips.clone(),
+            text_clip_bg: self.text_clip_bg.clone(),
         });
     }
 
@@ -402,6 +507,8 @@ impl<'a> DrawCx<'a> {
                 self.matrix = s.matrix;
                 self.rounded = s.rounded;
                 self.clip_polygon = s.clip_polygon;
+                self.poly_clips = s.poly_clips;
+                self.text_clip_bg = s.text_clip_bg;
             }
             None => log::error!("render: pop without push"),
         }
@@ -445,7 +552,7 @@ impl<'a> DrawCx<'a> {
         if color.0 & 0xff == 0 || self.culled() {
             return;
         }
-        if self.axis_aligned() {
+        if self.axis_aligned() && self.poly_clips.is_empty() {
             let c = self.color(color);
             let b = self.rect(
                 rect.origin.x.0,
@@ -495,24 +602,90 @@ impl<'a> DrawCx<'a> {
         if self.culled() {
             return;
         }
+        // Fast, seamless single-path fill when a single convex subject
+        // completely encloses a single polygon clip (e.g. a box background
+        // clipped by a concave or `evenodd` star polygon).
+        if self.poly_clips.len() == 1
+            && self.clip_polygon.is_none()
+            && contours.len() == 1
+            && contours[0].len() >= 3
+        {
+            let mapped: Vec<shape::Pt> = contours[0].iter().map(|&p| self.map_pt(p)).collect();
+            let pc = &self.poly_clips[0];
+            if crate::clip_poly::is_convex(&mapped)
+                && crate::clip_poly::convex_contains_all(&mapped, &pc.outline)
+            {
+                let gpui_rule = match pc.fill_rule {
+                    FillRule::NonZero => gpui::FillRule::NonZero,
+                    FillRule::EvenOdd => gpui::FillRule::EvenOdd,
+                };
+                let mut builder = gpui::PathBuilder::fill().with_style(gpui::PathStyle::Fill(
+                    gpui::FillOptions {
+                        fill_rule: gpui_rule,
+                    },
+                ));
+                let points: Vec<Point<Pixels>> = pc
+                    .outline
+                    .iter()
+                    .map(|&(x, y)| point(px(x), px(y)))
+                    .collect();
+                builder.add_polygon(&points, true);
+                match builder.build() {
+                    Ok(path) => {
+                        if let Some((paths, _)) = &mut self.measured {
+                            *paths += 1;
+                        }
+                        self.paint(|window, _| window.paint_path(path, c));
+                    }
+                    Err(err) => log::debug!("render: path not filled: {err}"),
+                }
+                return;
+            }
+        }
         let mut builder = gpui::PathBuilder::fill()
             .with_style(gpui::PathStyle::Fill(gpui::FillOptions { fill_rule: rule }));
         let mut any = false;
+        let poly_clips = self.poly_clips.clone();
         for contour in contours {
             if contour.len() < 3 {
                 continue;
             }
-            let mut mapped: Vec<shape::Pt> = contour.iter().map(|&p| self.map_pt(p)).collect();
+            let mut base: Vec<shape::Pt> = contour.iter().map(|&p| self.map_pt(p)).collect();
             if let Some(clip) = &self.clip_polygon {
-                mapped = shape::clip_convex(&mapped, clip);
-                if mapped.len() < 3 {
+                base = shape::clip_convex(&base, clip);
+                if base.len() < 3 {
                     continue;
                 }
             }
-            let points: Vec<Point<Pixels>> =
-                mapped.iter().map(|&(x, y)| point(px(x), px(y))).collect();
-            builder.add_polygon(&points, true);
-            any = true;
+            if poly_clips.is_empty() {
+                let points: Vec<Point<Pixels>> =
+                    base.iter().map(|&(x, y)| point(px(x), px(y))).collect();
+                builder.add_polygon(&points, true);
+                any = true;
+            } else {
+                let mut fragments = vec![base];
+                for pc in &poly_clips {
+                    let mut next = Vec::new();
+                    for frag in &fragments {
+                        for piece in pc.pieces.iter() {
+                            let clipped = shape::clip_convex(frag, piece);
+                            if clipped.len() >= 3 {
+                                next.push(clipped);
+                            }
+                        }
+                    }
+                    fragments = next;
+                    if fragments.is_empty() {
+                        break;
+                    }
+                }
+                for frag in fragments {
+                    let points: Vec<Point<Pixels>> =
+                        frag.iter().map(|&(x, y)| point(px(x), px(y))).collect();
+                    builder.add_polygon(&points, true);
+                    any = true;
+                }
+            }
         }
         if !any {
             return;
@@ -675,23 +848,35 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, local
     }
     let matrix = crate::decor::color_matrix(&state);
     // `clipPath`: everything below is drawn inside it, the view's border
-    // and children included. GPUI clips to rounded rectangles only, so a
-    // polygon draws inside the rectangle around it.
-    let clip_path = state.style.clip_path().map(|c| match c {
-        ClipPath::Inset(inset) => inset.resolve(state.frame.size),
-        c => (c.bounds(state.frame.size), CornerRadii::default()),
-    });
+    // and children included.
+    let clip_path = state.style.clip_path().cloned();
+    let frame_size = state.frame.size;
     drop(state);
     cx.set_transform(world);
     cx.push_opacity(opacity);
     if let Some(m) = matrix {
         cx.push_color_matrix(m);
     }
-    if let Some((rect, radii)) = clip_path {
-        cx.push_clip_rounded(rect, radii.to_array().map(|r| r.0));
+    let has_clip_path = clip_path.is_some();
+    if let Some(clip) = clip_path {
+        match clip {
+            ClipPath::Inset(inset) => {
+                let (rect, radii) = inset.resolve(frame_size);
+                cx.push_clip_rounded(rect, radii.to_array().map(|r| r.0));
+            }
+            ClipPath::Polygon {
+                fill_rule, points, ..
+            } => {
+                let poly = crate::clip_poly::resolve_polygon(&points, frame_size);
+                cx.push_clip_path_polygon(&poly, fill_rule);
+            }
+            other => {
+                cx.push_clip_rounded(other.bounds(frame_size), [0.0; 4]);
+            }
+        }
     }
     draw_content(cx, view, world);
-    if clip_path.is_some() {
+    if has_clip_path {
         cx.pop();
     }
     if matrix.is_some() {
@@ -720,6 +905,47 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     crate::decor::draw_background(cx, &state);
     let clip = state.clips();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    let clip_text = state
+        .style
+        .effects
+        .as_deref()
+        .filter(|e| e.background_clip_text)
+        .map(|e| TextClipBg {
+            world,
+            size: (w, h),
+            background: state.background(),
+            gradients: e.background_images.clone().into(),
+        });
+    let has_clip_text = clip_text.is_some();
+    if let Some(bg) = clip_text {
+        cx.push_text_clip_bg(bg);
+    }
+    let shader_replaces = crate::shader::replaces_children(&state);
+    if shader_replaces {
+        let natives = state.natives.clone();
+        drop(state);
+        cx.set_transform(world);
+        crate::shader::draw_effect(cx, view, world);
+        cx.set_transform(world);
+        for native in &natives {
+            let r = native.rect;
+            let m = Mat4::new()
+                .translate(r.origin.x.0, r.origin.y.0)
+                .then(&world);
+            cx.set_transform(m);
+            native.item.draw(cx, (r.size.width.0, r.size.height.0));
+            let b = cx.rect(0.0, 0.0, r.size.width.0, r.size.height.0);
+            cx.drawn.push((native.item.clone(), b));
+        }
+        cx.set_transform(world);
+        let state = view.state();
+        crate::decor::draw_border(cx, &state);
+        if has_clip_text {
+            cx.pop();
+        }
+        crate::decor::draw_outline_of(cx, &state);
+        return;
+    }
     if clip {
         cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
         crate::text::draw_shadow(cx, &state);
@@ -730,7 +956,7 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
         // stays in its backing store.
         cx.push_clip_rect(0.0, 0.0, w, h);
     }
-    crate::shader::draw(cx, &state);
+    crate::shader::draw(cx, view, &state);
     crate::text::draw(cx, &state);
     crate::image::draw(cx, &state);
     match cx.measured {
@@ -782,6 +1008,9 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     if clip {
         cx.pop();
         crate::decor::draw_border(cx, &state);
+    }
+    if has_clip_text {
+        cx.pop();
     }
     crate::decor::draw_outline_of(cx, &state);
 }
@@ -862,7 +1091,7 @@ impl Element for SurfaceElement {
         crate::system::window_prepaint(surface, window, cx);
         let start = std::time::Instant::now();
         if surface.wants_frames() {
-            surface.tick();
+            surface.tick_drawn();
         }
         if let Some(stats) = surface.stats.borrow_mut().as_mut() {
             stats.tick(start);

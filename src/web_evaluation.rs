@@ -64,6 +64,10 @@ pub(crate) trait ScriptHost {
     fn execute(&self, script: &str) {
         self.evaluate(script, EvalGuard::new(), Box::new(|_| {}));
     }
+
+    /// Invoked whenever a pending evaluation guard is cancelled so hosts can
+    /// drop unexecuted queued evaluations or cancel them on the native side.
+    fn on_cancelled(&self) {}
 }
 
 struct Pending {
@@ -201,10 +205,11 @@ impl Evaluations {
 
     fn cleanup(&self, entry: Pending) {
         entry.guard.cancel();
-        if entry.guard.was_dispatched()
-            && let Some(web) = self.web()
-        {
-            web.execute(&entry.cleanup);
+        if let Some(web) = self.web() {
+            web.on_cancelled();
+            if entry.guard.was_dispatched() {
+                web.execute(&entry.cleanup);
+            }
         }
     }
 
