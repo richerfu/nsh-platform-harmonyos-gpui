@@ -14,9 +14,10 @@ examples are adapted from https://github.com/huacnlee/nsh-platform-harmonyos
 (b36cb2f9a8702b5251850fcc193c3c39e359af41).
 Copyright 2026 Jason Lee <huacnlee@gmail.com>
 Portions copyright 2026 Longbridge <https://longbridge.com>
-Device test options and polygon coverage follow the NSH 0.11 update in
-https://github.com/richerfu/nsh-platform-harmonyos
-(424fecd405beec541ebcf236fd4ff0848826079f).
+Manifest packaging, OTA loading, IME composition, system services, native
+media, desktop window controls and device test coverage follow the NSH 0.11
+update in https://github.com/richerfu/nsh-platform-harmonyos
+(19844186b97f723c8b316cc7bf5863f2a32b0236).
 The GPUI host and device integration follow the same repository's GPUI work
 through c5b035c4aabac588a070f99e4891604d34205342. This standalone target
 builds its own GPUI runner and packages the ArkTS host in the entry module.

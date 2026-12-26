@@ -180,7 +180,7 @@ pub(super) fn main() -> Result<()> {
     }
     checked(&mut nsh, "nsh build")?;
     let runner = work.join("runner");
-    config.speech = runner::write(&runner, app, arch, config.rust(), &opts)?;
+    config.speech = runner::write(&runner, app, arch, &config, &opts)?;
     let library = runner::build(&runner, &ndk, arch, release, opts.verbose)?;
     let signed = project::generate(&out, &config, &build, dev_port, &opts, &ndk, arch, &library)?;
     println!("DevEco project: {}", out.display());
@@ -199,14 +199,15 @@ pub(super) fn main() -> Result<()> {
     let hap = tools::hap(&tools, &out, &config.id, signed, &opts, release)?;
     println!("HAP: {}", hap.display());
     if !packaging {
+        ensure!(
+            signed || opts.runtime_os == Runtime::Openharmony,
+            "Cannot install an unsigned HAP on HarmonyOS ({}). Open {} in DevEco Studio, configure Signing Configs for product \"default\", and re-run.",
+            hap.display(),
+            out.display()
+        );
         let device = tools::Device::install(&tools, opts.device.as_deref(), &hap)?;
         if let Some(plan) = plan {
-            return plan.run(
-                &opts,
-                device,
-                &config,
-                dev_port.context("missing test port")?,
-            );
+            return plan.run(&opts, device, &config);
         }
         tools::run(&device, &entry, &config.id, dev_port, release)?;
     }

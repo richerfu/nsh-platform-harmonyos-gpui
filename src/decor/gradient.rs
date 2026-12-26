@@ -19,17 +19,19 @@
 
 use std::{cell::RefCell, hash::Hasher, sync::Arc};
 
-use gpui::RenderImage;
+use gpui::{Bounds, Pixels, RenderImage};
 use nsh_core::{
     Color, Gradient, GradientKind, GradientSize,
+    canvas::FillRule,
     geometry::{Points, Radians, Size, deg},
 };
 use rustc_hash::{FxHashMap, FxHasher};
+use tiny_skia as sk;
 
 use super::shape::{self, Pt, circular, clip_convex};
 use crate::{
     geom::rect,
-    render::{DrawCx, corners},
+    render::{DrawCx, PolyClip, corners},
 };
 
 /// Most pixels along a side of a gradient's image.
@@ -218,6 +220,207 @@ fn straight(c: [f32; 4]) -> Color {
     Color(u32::from_be_bytes([r, g, b, a]))
 }
 
+/// Prepared CSS background color + stacked gradients for sampling at
+/// points in the owning view's box coordinates (`backgroundClip: "text"`
+/// and offscreen shader snapshots).
+pub(crate) struct BackgroundSampler {
+    base: [f32; 4],
+    layers: Vec<(Geometry, Ramp)>,
+}
+
+impl BackgroundSampler {
+    /// Builds a sampler for `bg` and `gradients` (CSS order: topmost first)
+    /// over a `w` × `h` box, transforming colors through `color`.
+    pub(crate) fn new(
+        bg: Color,
+        gradients: &[Gradient],
+        w: f32,
+        h: f32,
+        color: impl Fn(Color) -> [f32; 4],
+    ) -> Self {
+        let [r, g, b, a] = color(bg);
+        let base = [r * a, g * a, b * a, a];
+        let mut layers = Vec::with_capacity(gradients.len());
+        if w > 0.0 && h > 0.0 {
+            for grad in gradients.iter().rev() {
+                if grad.stops.len() >= 2 {
+                    layers.push((Geometry::of(grad.kind, w, h), Ramp::new(grad, w, h, &color)));
+                }
+            }
+        }
+        Self { base, layers }
+    }
+
+    /// True when neither background color nor any gradient paints visible
+    /// pixels.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.base[3] <= 0.0 && self.layers.is_empty()
+    }
+
+    /// Samples premultiplied RGBA at point `p` in box coordinates.
+    pub(crate) fn sample(&self, p: Pt) -> [f32; 4] {
+        let mut out = self.base;
+        for (geom, ramp) in &self.layers {
+            let src = ramp.at(geom.t(p));
+            let inv = 1.0 - src[3];
+            out = [
+                src[0] + out[0] * inv,
+                src[1] + out[1] * inv,
+                src[2] + out[2] * inv,
+                src[3] + out[3] * inv,
+            ];
+        }
+        out
+    }
+
+    /// Hashes the sampler's colors and geometry for atlas caching.
+    pub(crate) fn hash_into(&self, hasher: &mut FxHasher) {
+        for v in self.base {
+            hasher.write_u32(v.to_bits());
+        }
+        hasher.write_usize(self.layers.len());
+        for (geom, ramp) in &self.layers {
+            hash_geometry(hasher, *geom);
+            hasher.write_u8(ramp.repeating as u8);
+            for (c, p) in &ramp.stops {
+                for v in c.iter().chain([p]) {
+                    hasher.write_u32(v.to_bits());
+                }
+            }
+        }
+    }
+}
+
+/// Converts a premultiplied RGBA color modulated by an 8-bit coverage `mask`
+/// into straight BGRA bytes for GPUI `RenderImage`.
+pub(crate) fn bgra_with_mask(c: [f32; 4], mask: u8) -> [u8; 4] {
+    if mask == 0 {
+        return [0; 4];
+    }
+    let m = f32::from(mask) / 255.0;
+    bgra([c[0] * m, c[1] * m, c[2] * m, c[3] * m])
+}
+
+/// Looks up or inserts a cached `RenderImage` under `key`, releasing any
+/// evicted images from GPUI's texture atlas.
+pub(crate) fn cached_image(
+    cx: &mut DrawCx<'_>,
+    key: u64,
+    make: impl FnOnce() -> Option<RenderImage>,
+) -> Option<Arc<RenderImage>> {
+    let result = KEPT.with_borrow_mut(|kept| {
+        if let Some(image) = kept.get(key) {
+            return Some((image, Vec::new()));
+        }
+        let image = Arc::new(make()?);
+        let dropped = kept.insert(key, image.clone());
+        Some((image, dropped))
+    });
+    let (image, dropped) = result?;
+    for old in dropped {
+        cx.app.drop_image(old, Some(&mut *cx.window));
+    }
+    Some(image)
+}
+
+/// Hashes `placed` and all active `PolyClip`s into `hasher`.
+pub(crate) fn hash_poly_clips(hasher: &mut FxHasher, placed: Bounds<Pixels>, clips: &[PolyClip]) {
+    hasher.write_usize(clips.len());
+    if clips.is_empty() {
+        return;
+    }
+    for v in [
+        f32::from(placed.origin.x),
+        f32::from(placed.origin.y),
+        f32::from(placed.size.width),
+        f32::from(placed.size.height),
+    ] {
+        hasher.write_u32(v.to_bits());
+    }
+    for clip in clips {
+        hasher.write_u8(match clip.fill_rule {
+            FillRule::NonZero => 0,
+            FillRule::EvenOdd => 1,
+        });
+        hasher.write_usize(clip.outline.len());
+        for &(x, y) in clip.outline.iter() {
+            hasher.write_u32(x.to_bits());
+            hasher.write_u32(y.to_bits());
+        }
+    }
+}
+
+/// Multiplies the alpha channel of a straight BGRA pixel buffer `buf`
+/// (`size.0 × size.1`) by anti-aliased `tiny-skia` masks for every active
+/// `PolyClip` mapped from window coordinates into `placed`.
+pub(crate) fn apply_poly_mask(
+    buf: &mut [u8],
+    size: (u32, u32),
+    placed: Bounds<Pixels>,
+    clips: &[PolyClip],
+) {
+    if clips.is_empty() || size.0 == 0 || size.1 == 0 {
+        return;
+    }
+    let bw = f32::from(placed.size.width);
+    let bh = f32::from(placed.size.height);
+    if bw <= 0.0 || bh <= 0.0 {
+        return;
+    }
+    let bx = f32::from(placed.origin.x);
+    let by = f32::from(placed.origin.y);
+    let sx = size.0 as f32 / bw;
+    let sy = size.1 as f32 / bh;
+    for clip in clips {
+        let Some(mut mask) = sk::Mask::new(size.0, size.1) else {
+            return;
+        };
+        let mut pb = sk::PathBuilder::new();
+        let mut first = true;
+        for &(wx, wy) in clip.outline.iter() {
+            let px = (wx - bx) * sx;
+            let py = (wy - by) * sy;
+            if first {
+                pb.move_to(px, py);
+                first = false;
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        pb.close();
+        let rule = match clip.fill_rule {
+            FillRule::NonZero => sk::FillRule::Winding,
+            FillRule::EvenOdd => sk::FillRule::EvenOdd,
+        };
+        if let Some(path) = pb.finish() {
+            mask.fill_path(&path, rule, true, sk::Transform::identity());
+        }
+        let data = mask.data();
+        for (px, &cov) in buf.as_chunks_mut::<4>().0.iter_mut().zip(data.iter()) {
+            if cov == 0 {
+                px.copy_from_slice(&[0, 0, 0, 0]);
+            } else if cov < 255 {
+                let a = (u16::from(px[3]) * u16::from(cov) + 127) / 255;
+                px[3] = a as u8;
+                if px[3] == 0 {
+                    px.copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+}
+
+fn hash_geometry(hasher: &mut FxHasher, geometry: Geometry) {
+    let floats: [f32; 6] = match geometry {
+        Geometry::Linear { a, b } => [0.0, a.0, a.1, b.0, b.1, 0.0],
+        Geometry::Radial { c, r } => [1.0, c.0, c.1, r.0, r.1, 0.0],
+        Geometry::Conic { c, from } => [2.0, c.0, c.1, from, 0.0, 0.0],
+    };
+    for v in floats {
+        hasher.write_u32(v.to_bits());
+    }
+}
+
 /// A drawing pass starts (images drawn in recent passes are kept).
 pub(crate) fn new_pass() {
     KEPT.with_borrow_mut(|kept| kept.pass += 1);
@@ -261,21 +464,13 @@ fn draw_image(
         (f32::from(b.size.width) * cx.scale).clamp(1.0, max).ceil() as u32,
         (f32::from(b.size.height) * cx.scale).clamp(1.0, max).ceil() as u32,
     );
-    let key = image_key(ramp, geometry, w, h, size);
-    let image = KEPT.with_borrow_mut(|kept| {
-        if let Some(image) = kept.get(key) {
-            return Some((image, Vec::new()));
-        }
-        let image = Arc::new(rasterize(ramp, geometry, w, h, size)?);
-        let dropped = kept.insert(key, image.clone());
-        Some((image, dropped))
-    });
-    let Some((image, dropped)) = image else {
+    let poly_clips = cx.poly_clips().to_vec();
+    let key = image_key(ramp, geometry, w, h, size, b, &poly_clips);
+    let Some(image) = cached_image(cx, key, || {
+        rasterize(ramp, geometry, w, h, size, b, &poly_clips)
+    }) else {
         return;
     };
-    for old in dropped {
-        cx.app.drop_image(old, Some(&mut *cx.window));
-    }
     let k = cx.transform_scale();
     let (visible, radii) = cx.clip_rounded(b, corners(radii, k));
     cx.paint(|window, _| {
@@ -286,16 +481,20 @@ fn draw_image(
 }
 
 /// The key of a gradient image: everything its pixels depend on.
-fn image_key(ramp: &Ramp, geometry: Geometry, w: f32, h: f32, size: (u32, u32)) -> u64 {
+fn image_key(
+    ramp: &Ramp,
+    geometry: Geometry,
+    w: f32,
+    h: f32,
+    size: (u32, u32),
+    placed: Bounds<Pixels>,
+    clips: &[PolyClip],
+) -> u64 {
     let mut hasher = FxHasher::default();
     hasher.write_u32(size.0);
     hasher.write_u32(size.1);
-    let floats: [f32; 6] = match geometry {
-        Geometry::Linear { a, b } => [0.0, a.0, a.1, b.0, b.1, 0.0],
-        Geometry::Radial { c, r } => [1.0, c.0, c.1, r.0, r.1, 0.0],
-        Geometry::Conic { c, from } => [2.0, c.0, c.1, from, 0.0, 0.0],
-    };
-    for v in floats.into_iter().chain([w, h]) {
+    hash_geometry(&mut hasher, geometry);
+    for v in [w, h] {
         hasher.write_u32(v.to_bits());
     }
     hasher.write_u8(ramp.repeating as u8);
@@ -304,6 +503,7 @@ fn image_key(ramp: &Ramp, geometry: Geometry, w: f32, h: f32, size: (u32, u32)) 
             hasher.write_u32(v.to_bits());
         }
     }
+    hash_poly_clips(&mut hasher, placed, clips);
     hasher.finish()
 }
 
@@ -314,6 +514,8 @@ fn rasterize(
     w: f32,
     h: f32,
     size: (u32, u32),
+    placed: Bounds<Pixels>,
+    clips: &[PolyClip],
 ) -> Option<RenderImage> {
     let (pw, ph) = (size.0 as usize, size.1 as usize);
     let mut buf = vec![0u8; pw * ph * 4];
@@ -352,6 +554,9 @@ fn rasterize(
                 fill_row(row, &mut buf);
             }
         }
+    }
+    if !clips.is_empty() {
+        apply_poly_mask(&mut buf, size, placed, clips);
     }
     let image = image::RgbaImage::from_raw(size.0, size.1, buf)?;
     Some(RenderImage::new(vec![image::Frame::new(image)]))

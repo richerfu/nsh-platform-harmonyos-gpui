@@ -21,8 +21,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, FocusHandle, Hitbox, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels,
-    ScrollDelta, ScrollEvent, TouchPhase, Window,
+    LongPressEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    PinchEvent, Pixels, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchPhase, Window,
 };
 
 use crate::{
@@ -90,6 +90,7 @@ fn button(b: MouseButton) -> Option<u8> {
 /// window lost it to another one, a system gesture took it).
 fn cancel_press(surface: &Rc<Surface>, modifiers: &gpui::Modifiers) {
     surface.input_pressed.set(surface.input_pressed.get() & !1);
+    let touch = surface.input_touch_press.replace(false);
     crate::input::pointer(
         surface,
         PointerEvent {
@@ -98,7 +99,7 @@ fn cancel_press(surface: &Rc<Surface>, modifiers: &gpui::Modifiers) {
             y: 0.0,
             button: 0,
             pointer: 1,
-            touch: false,
+            touch,
             pen: false,
             time: surface.clock(),
             modifiers: crate::keys::modifiers(modifiers),
@@ -106,6 +107,9 @@ fn cancel_press(surface: &Rc<Surface>, modifiers: &gpui::Modifiers) {
             pressed_button: None,
         },
     );
+    if touch {
+        crate::input::clear_hover(surface, crate::keys::modifiers(modifiers));
+    }
 }
 
 pub(crate) fn root_point(surface: &Surface, position: gpui::Point<Pixels>) -> (f32, f32) {
@@ -152,17 +156,19 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
     cx: &mut App,
 ) {
     let _in = crate::window::enter(surface, root);
-    if surface.window_focus_requested.take() && !focus.is_focused(window) {
+    if surface.take_window_focus_request(root) && !focus.is_focused(window) {
         let focus = focus.clone();
         window.defer(cx, move |window, cx| window.focus(&focus, cx));
     }
     // The focused field's caret shows while the surface has the window's
     // focus; text and input methods come through the input handler.
     let has_focus = crate::window::is_active(window, cx) && focus.is_focused(window);
-    if crate::text_input::window_focus(surface, has_focus) {
+    if crate::text_input::window_focus(surface, root, has_focus) {
         window.refresh();
     }
-    if crate::text_input::wants_text(surface)
+    if (crate::system::dialog_ime::active(surface)
+        || crate::text_input::wants_text_in(surface, root)
+        || crate::key_focus::wants_text_in(surface, root))
         && let Some(view) = view.upgrade()
     {
         window.handle_input(focus, gpui::ElementInputHandler::new(bounds, view), cx);
@@ -178,12 +184,168 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
     let s = surface.clone();
     let h = hitbox.clone();
     let f = focus.clone();
+    window.on_mouse_event(move |e: &TouchDragEvent, phase, window, cx| {
+        let _in = crate::window::enter(&s, root);
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let (x, y) = root_point(&s, e.position);
+        match e.phase {
+            TouchPhase::Started => {
+                if !over(&s, &h, e.position, window) {
+                    return;
+                }
+                if crate::window::blocked(&s, root, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                s.seen_mouse_move.set(false);
+                if !crate::input::wants_touch_drag(&s, x, y) {
+                    return;
+                }
+                if takes_focus(f.is_focused(window), window.focused(cx).is_some(), || {
+                    crate::input::focusable_at(&s, x, y)
+                }) {
+                    window.focus(&f, cx);
+                }
+                s.touch_dragging.set(true);
+                crate::input::pointer(
+                    &s,
+                    PointerEvent {
+                        kind: PointerKind::Down,
+                        x,
+                        y,
+                        button: 0,
+                        pointer: 2,
+                        touch: true,
+                        pen: false,
+                        time: s.clock(),
+                        modifiers: Default::default(),
+                        clicks: 1,
+                        pressed_button: None,
+                    },
+                );
+                window.prevent_default();
+                cx.stop_propagation();
+                crate::rt::flush(cx);
+            }
+            TouchPhase::Moved => {
+                if !s.touch_dragging.get() {
+                    return;
+                }
+                crate::input::pointer(
+                    &s,
+                    PointerEvent {
+                        kind: PointerKind::Move,
+                        x,
+                        y,
+                        button: 0,
+                        pointer: 2,
+                        touch: true,
+                        pen: false,
+                        time: s.clock(),
+                        modifiers: Default::default(),
+                        clicks: 0,
+                        pressed_button: None,
+                    },
+                );
+                window.prevent_default();
+                cx.stop_propagation();
+                crate::rt::flush(cx);
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if !s.touch_dragging.replace(false) {
+                    return;
+                }
+                let kind = if e.phase == TouchPhase::Cancelled {
+                    PointerKind::Cancel
+                } else {
+                    PointerKind::Up
+                };
+                crate::input::pointer(
+                    &s,
+                    PointerEvent {
+                        kind,
+                        x,
+                        y,
+                        button: 0,
+                        pointer: 2,
+                        touch: true,
+                        pen: false,
+                        time: s.clock(),
+                        modifiers: Default::default(),
+                        clicks: 1,
+                        pressed_button: None,
+                    },
+                );
+                crate::input::clear_hover(&s, Default::default());
+                window.prevent_default();
+                cx.stop_propagation();
+                crate::rt::flush(cx);
+            }
+        }
+    });
+
+    let s = surface.clone();
+    let h = hitbox.clone();
+    window.on_mouse_event(move |e: &LongPressEvent, phase, window, cx| {
+        let _in = crate::window::enter(&s, root);
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let (x, y) = root_point(&s, e.position);
+        match e.phase {
+            TouchPhase::Started => {
+                if !over(&s, &h, e.position, window) {
+                    return;
+                }
+                if crate::window::blocked(&s, root, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                s.seen_mouse_move.set(false);
+                if crate::input::wants_long_press(&s, x, y) {
+                    if s.input_pressed.get() & 1 != 0 {
+                        cancel_press(&s, &gpui::Modifiers::default());
+                    }
+                    if crate::input::handle_long_press(&s, x, y, Default::default()) {
+                        s.long_pressing.set(true);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        crate::rt::flush(cx);
+                    }
+                }
+            }
+            TouchPhase::Moved | TouchPhase::Ended | TouchPhase::Cancelled => {
+                if !s.long_pressing.get() {
+                    return;
+                }
+                if matches!(e.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    s.long_pressing.set(false);
+                    crate::input::clear_hover(&s, Default::default());
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                crate::rt::flush(cx);
+            }
+        }
+    });
+
+    let s = surface.clone();
+    let h = hitbox.clone();
+    let f = focus.clone();
     window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
         let _in = crate::window::enter(&s, root);
         // Hit tested at the event's own position against the frame on
         // screen: a press is the surface's whatever the window last saw
         // (no move since it opened, keyboard input since).
-        if phase != DispatchPhase::Bubble || !over(&s, &h, e.position, window) {
+        if phase != DispatchPhase::Bubble
+            || s.touch_dragging.get()
+            || s.long_pressing.get()
+            || !over(&s, &h, e.position, window)
+        {
             return;
         }
         let Some(button) = button(e.button) else {
@@ -216,6 +378,10 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             cx.stop_propagation();
             return;
         }
+        let touch = button == 0 && !s.environment.get().desktop() && !s.seen_mouse_move.get();
+        if button == 0 {
+            s.input_touch_press.set(touch);
+        }
         s.input_pressed.set(s.input_pressed.get() | 1 << button);
         crate::input::pointer(
             &s,
@@ -225,7 +391,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
                 y,
                 button,
                 pointer: 1,
-                touch: false,
+                touch,
                 pen: false,
                 time: s.clock(),
                 modifiers: crate::keys::modifiers(&e.modifiers),
@@ -240,7 +406,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
     let s = surface.clone();
     window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
         let _in = crate::window::enter(&s, root);
-        if phase != DispatchPhase::Bubble {
+        if phase != DispatchPhase::Bubble || s.touch_dragging.get() || s.long_pressing.get() {
             return;
         }
         let Some(button) = button(e.button) else {
@@ -271,7 +437,9 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             return;
         }
         s.input_pressed.set(pressed & !(1 << button));
+        let touch = button == 0 && s.input_touch_press.replace(false);
         let (x, y) = root_point(&s, e.position);
+        let modifiers = crate::keys::modifiers(&e.modifiers);
         crate::input::pointer(
             &s,
             PointerEvent {
@@ -280,14 +448,17 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
                 y,
                 button,
                 pointer: 1,
-                touch: false,
+                touch,
                 pen: false,
                 time: s.clock(),
-                modifiers: crate::keys::modifiers(&e.modifiers),
+                modifiers,
                 clicks: e.click_count as u32,
                 pressed_button: None,
             },
         );
+        if touch {
+            crate::input::clear_hover(&s, modifiers);
+        }
         crate::rt::flush(cx);
     });
 
@@ -298,6 +469,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         if phase != DispatchPhase::Bubble {
             return;
         }
+        s.seen_mouse_move.set(true);
         let hovered = over(&s, &h, e.position, window);
         if e.pressed_button.is_none() {
             if s.input_pressed.get() & 1 != 0 {
@@ -380,6 +552,15 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             return;
         }
         let (x, y) = root_point(&s, e.position);
+        if e.source == ScrollSource::Touch {
+            s.seen_mouse_move.set(false);
+            if s.input_pressed.get() & 1 != 0 {
+                cancel_press(&s, &e.modifiers);
+            }
+            if matches!(e.touch_phase, TouchPhase::Started | TouchPhase::Moved) {
+                crate::input::dismiss_keyboard_on_touch_scroll(&s, x, y);
+            }
+        }
         // GPUI's deltas move the content (positive: down / right); nsh's
         // scroll toward the end.
         let (dx, dy, precise) = match e.delta {
@@ -472,6 +653,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         let vk = crate::keys::vk_of(&e.keystroke.key);
         // A binding of typed characters needs the text the key types.
         let wants_raw = crate::input::hears_keys(&s)
+            || crate::key_focus::wants_text(&s)
             || (vk.is_none() && crate::keymap::mounted(&s))
             || crate::keymap::takes_typed(&s);
         let raw = wants_raw.then(|| crate::keys::RawKey::down(&e.keystroke, e.is_held));
@@ -479,7 +661,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             vk: vk.unwrap_or(0),
             down: true,
             repeat: e.is_held,
-            modifiers: crate::keys::modifiers(&e.keystroke.modifiers),
+            modifiers: crate::keys::keystroke_modifiers(&e.keystroke),
         };
         let handled = if crate::native::focused(&s, window) {
             crate::input::component_key(&s, event, raw.as_ref())
@@ -512,7 +694,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             vk: vk.unwrap_or(0),
             down: false,
             repeat: false,
-            modifiers: crate::keys::modifiers(&e.keystroke.modifiers),
+            modifiers: crate::keys::keystroke_modifiers(&e.keystroke),
         };
         // A release a capture rule took is kept from the window's own
         // handlers, as a captured press is; so is the Alt release the

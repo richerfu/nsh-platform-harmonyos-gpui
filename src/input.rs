@@ -138,6 +138,8 @@ pub(crate) struct Modifiers {
     pub(crate) alt: bool,
     /// The Windows key.
     pub(crate) meta: bool,
+    /// AltGr character production (`is_alt_graph`).
+    pub(crate) alt_graph: bool,
 }
 
 impl Modifiers {
@@ -148,7 +150,7 @@ impl Modifiers {
             alt: self.alt,
             shift: self.shift,
             cmd: self.meta,
-            alt_graph: false,
+            alt_graph: self.alt_graph,
         }
     }
 }
@@ -1462,11 +1464,9 @@ pub(crate) fn window_key(
         0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C,
     ];
     // Nor does a shortcut (held with Ctrl, Alt or the Windows / Command
-    // key). Ctrl+Alt alone may be AltGr typing (Windows sends it so), which
-    // counts, as the keymap's typed characters take it (`alt_graph`).
-    let m = event.modifiers;
-    let mut held = m.core();
-    held.alt_graph = m.ctrl && m.alt && !m.meta;
+    // key). Only actual AltGr character production (`alt_graph: true`) counts
+    // as typing rather than a shortcut.
+    let held = event.modifiers.core();
     if event.down && !MODIFIERS.contains(&event.vk) && !held.holds_shortcut() {
         surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     }
@@ -1517,10 +1517,18 @@ pub(crate) fn key_now_raw(
     // The window's shortcuts (full screen, the dev host's reload) work
     // wherever the focus is.
     let shortcut = surface.shortcuts.borrow().iter().any(|f| f(&event));
+    if !shortcut {
+        match crate::system::key(surface, &event) {
+            crate::system::DialogKeyOutcome::Consumed => return true,
+            crate::system::DialogKeyOutcome::PassToIme => return false,
+            crate::system::DialogKeyOutcome::NotOpen => {}
+        }
+    }
     let field = crate::text_input::focused(surface);
-    let editing = field.is_some();
+    let editing = field.is_some()
+        || crate::system::dialog_ime::active(surface)
+        || crate::key_focus::wants_text(surface);
     let mut handled = shortcut
-        || crate::system::key(surface, &event)
         || crate::keymap::key_stroke(
             surface,
             &event,
@@ -1651,7 +1659,8 @@ pub(crate) fn notify_raw(
     // the platform's default, so the mounted rules are read here.
     let captured = captures(surface, &view, raw.stroke());
     event.default_prevented = captured;
-    event.is_composing = crate::text_input::ime::marked_text_range(surface).is_some();
+    event.is_composing = crate::text_input::ime::marked_text_range(surface).is_some()
+        || crate::key_focus::composing(surface);
     // GPUI gives a key no time of its own: it is timed as it arrives, on
     // the clock of the pointer's touches.
     event.timestamp = surface.clock() * 1000.0;
@@ -2191,8 +2200,12 @@ fn down(
         finish(surface, stale, true);
     }
     let Some(mut hit) = pick(&surface.input_root(), x, y, true) else {
+        crate::system::close_edit_menu(surface);
         return;
     };
+    if hit.item.is_none() {
+        crate::system::close_edit_menu(surface);
+    }
     crate::key_focus::pointer_down(surface, &hit.view);
     let touch = key != Key::Mouse;
     let mut item = None;
@@ -2321,7 +2334,7 @@ fn down(
             .iter()
             .find(|view| view.state().props.focusable == Some(true))
         {
-            crate::key_focus::focus(surface, target);
+            crate::key_focus::focus_pointer(surface, target);
         }
     }
     // The gate follows the first pointer only, as on the other platforms.
@@ -2490,6 +2503,9 @@ fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
                     p.reporting = false;
                 }
                 p.gate = None;
+                if p.touch {
+                    dismiss_keyboard_on_scroll_view(surface, &view);
+                }
                 crate::scroll::drag_begin(surface, &view);
                 // The drag scrolls from where it began: the slop is not lost.
                 crate::scroll::drag_move(surface, &view, tx, ty);
@@ -3443,6 +3459,205 @@ fn set_hovered(
         set_state(surface, v, HOVERED, true);
         mouse_event(surface, v, EventKind::MouseEnter, at, modifiers, button);
     }
+}
+
+/// Whether a touch starting at `(x, y)` (root coordinates) should claim
+/// `TouchDragEvent` for direct NSH pointer/gesture delivery instead of
+/// letting ArkUI's native `PanGesture` turn it into a `ScrollEvent`.
+pub(crate) fn wants_touch_drag(surface: &Surface, x: f32, y: f32) -> bool {
+    if crate::chrome::menu_open(surface) || surface.input.js_block.get() {
+        return true;
+    }
+    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
+        return false;
+    };
+    if hit.item.is_some() || hit.view.kind() == ViewKind::Input {
+        return true;
+    }
+    for v in chain(&hit.view) {
+        let s = v.state();
+        let values = gesture_values(surface, &v, s.id);
+        let direct = s.events.contains(EventKind::Touch)
+            || s.events.contains(EventKind::PanStart)
+            || s.events.contains(EventKind::PanEnd)
+            || values.pan_x.is_some()
+            || values.pan_y.is_some()
+            || s.props.pan_activation.is_some()
+            || s.props.window_drag == Some(true)
+            || s.props.window_resize.is_some();
+        if direct {
+            return true;
+        }
+        // Stop at the first scroll view when no inner control wanted direct
+        // touch dragging: ArkUI's native PanGesture handles smooth scrolling.
+        if s.kind == ViewKind::Scroll {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a long press at `(x, y)` (root coordinates) has an NSH target
+/// (`onLongPress`, `onContextMenu`, input field, or selectable text).
+pub(crate) fn wants_long_press(surface: &Surface, x: f32, y: f32) -> bool {
+    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
+        return false;
+    };
+    if hit.item.is_some() {
+        return false;
+    }
+    if over_link(&hit.view, x, y) {
+        let (lx, ly) = local(&hit.view, x, y);
+        let s = hit.view.state();
+        if s.text
+            .as_ref()
+            .and_then(|t| t.text.link_at(crate::text::char_at(&s, lx, ly)?))
+            .is_some_and(|l| l.events.contains(EventKind::LongPress))
+        {
+            return true;
+        }
+    }
+    let area = crate::selectable_view::area_of(&hit.view);
+    for v in chain(&hit.view) {
+        let s = v.state();
+        if !s.props.accessibility.state.disabled && s.events.contains(EventKind::LongPress) {
+            return true;
+        }
+        if s.events.contains(EventKind::ContextMenu)
+            || s.kind == ViewKind::Input
+            || crate::text::selectable(&s)
+            || area.as_ref() == Some(&v)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Dispatches a GPUI-recognized `LongPressEvent` at `(x, y)` (root coordinates).
+pub(crate) fn handle_long_press(
+    surface: &Rc<Surface>,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+) -> bool {
+    surface.control(|c| c.set_input_modality(InputModality::Pointer));
+    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
+        return false;
+    };
+    if hit.item.is_some() {
+        return false;
+    }
+    {
+        let (lx, ly) = local(&hit.view, x, y);
+        let link = {
+            let s = hit.view.state();
+            s.text
+                .as_ref()
+                .filter(|t| !t.text.links.is_empty())
+                .and_then(|t| t.text.link_at(crate::text::char_at(&s, lx, ly)?).copied())
+        };
+        if let Some(link) = link
+            && link.events.contains(EventKind::LongPress)
+        {
+            let event = nsh_core::PressEvent {
+                position: nsh_core::geometry::point(Points(lx), Points(ly)),
+                page_position: nsh_core::geometry::point(Points(x), Points(y)),
+                modifiers: modifiers.core(),
+                clicks: 1,
+            };
+            surface.event(link.node, EventKind::LongPress, EventPayload::Press(event));
+            return true;
+        }
+    }
+    let area = crate::selectable_view::area_of(&hit.view);
+    for v in chain(&hit.view) {
+        let (id, disabled, long_press, ctx_menu, input, selectable) = {
+            let s = v.state();
+            (
+                s.id,
+                s.props.accessibility.state.disabled,
+                s.events.contains(EventKind::LongPress),
+                s.events.contains(EventKind::ContextMenu),
+                s.kind == ViewKind::Input,
+                crate::text::selectable(&s),
+            )
+        };
+        if !disabled && long_press {
+            let (lx, ly) = local(&v, x, y);
+            let event = nsh_core::PressEvent {
+                position: nsh_core::geometry::point(Points(lx), Points(ly)),
+                page_position: nsh_core::geometry::point(Points(x), Points(y)),
+                modifiers: modifiers.core(),
+                clicks: 1,
+            };
+            surface.event(id, EventKind::LongPress, EventPayload::Press(event));
+            return true;
+        }
+        if ctx_menu {
+            let (lx, ly) = local(&v, x, y);
+            let event = nsh_core::ContextMenuEvent::new(
+                nsh_core::geometry::point(Points(lx), Points(ly)),
+                nsh_core::geometry::point(Points(x), Points(y)),
+                modifiers.core(),
+                Some(nsh_core::PointerType::Touch),
+            );
+            surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+            return true;
+        }
+        if input {
+            crate::text_input::context_menu(surface, &v);
+            return true;
+        }
+        match &area {
+            Some(area) if *area == v => {
+                crate::selectable_view::context_menu(surface, area);
+                return true;
+            }
+            None if selectable => {
+                crate::text::context_menu(surface, &v);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Blurs active text/IME focus if `view` has `keyboardDismissMode="on-drag"`
+/// or `"interactive"`.
+fn dismiss_keyboard_on_scroll_view(surface: &Rc<Surface>, view: &NshView) {
+    if matches!(
+        crate::scroll::keyboard_dismiss_mode(view),
+        nsh_core::KeyboardDismissMode::OnDrag | nsh_core::KeyboardDismissMode::Interactive
+    ) {
+        crate::text_input::blur_all(surface);
+        if crate::key_focus::wants_text(surface) {
+            crate::key_focus::clear(surface);
+        }
+    }
+}
+
+/// Applies `keyboardDismissMode` when a touch scroll gesture starts or moves
+/// over `(x, y)` (root coordinates).
+pub(crate) fn dismiss_keyboard_on_touch_scroll(surface: &Rc<Surface>, x: f32, y: f32) {
+    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
+        return;
+    };
+    for v in chain(&hit.view) {
+        if v.kind() == ViewKind::Scroll {
+            dismiss_keyboard_on_scroll_view(surface, &v);
+        }
+    }
+}
+
+/// Clears any hover state left behind by touch-synthesized pointer events.
+pub(crate) fn clear_hover(surface: &Rc<Surface>, modifiers: Modifiers) {
+    let at = surface.input.last.take().unwrap_or((0.0, 0.0));
+    set_hovered(surface, Vec::new(), at, modifiers, None);
+    hover_link(surface, None, at, modifiers, None);
+    set_hover_item(surface, None, at, modifiers);
+    surface.input_hovered.set(false);
 }
 
 /// The keyboard's modifiers changed (`modifiers` held now): while the

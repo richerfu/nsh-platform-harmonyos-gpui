@@ -39,7 +39,7 @@
 //! corners, matching the clip of the children; Android's `elevation` is
 //! Android only.
 
-mod gradient;
+pub(crate) mod gradient;
 pub(crate) mod shape;
 
 use gpui::{BoxShadow, point, px};
@@ -248,7 +248,7 @@ fn outer_shadow(
         solid_outer_shadow(cx, w, h, radii, spec, cut);
         return;
     }
-    if cx.axis_aligned() {
+    if cx.axis_aligned() && !cx.has_poly_clip() {
         let k = cx.transform_scale();
         let shadows = [BoxShadow {
             color: cx.color(spec.color),
@@ -307,7 +307,7 @@ fn solid_outer_shadow(
         cx.fill_rect(shape, shape_radii, spec.color);
         return;
     }
-    if cx.axis_aligned() && spec.dx == 0.0 && spec.dy == 0.0 && s > 0.0 {
+    if cx.axis_aligned() && !cx.has_poly_clip() && spec.dx == 0.0 && spec.dy == 0.0 && s > 0.0 {
         let k = cx.transform_scale();
         let bounds = cx.rect(-s, -s, sw, sh);
         let c = corners(shape_radii, k);
@@ -349,7 +349,7 @@ fn inset_shadow(
     if padding.size.width.0 <= 0.0 || padding.size.height.0 <= 0.0 {
         return;
     }
-    if cx.axis_aligned() {
+    if cx.axis_aligned() && !cx.has_poly_clip() {
         let k = cx.transform_scale();
         let shadows = [BoxShadow {
             color: cx.color(spec.color),
@@ -589,7 +589,7 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: [f32; 4
     };
     let k = cx.transform_scale();
     let bounds = cx.rect(0.0, 0.0, w, h);
-    let quad_fits = cx.axis_aligned() && fits(bounds, corners(radii, k));
+    let quad_fits = cx.axis_aligned() && !cx.has_poly_clip() && fits(bounds, corners(radii, k));
     if let (Some(color), Some(style), true) = (shared, quad_style, quad_fits) {
         let quad = border_quad(
             bounds,
@@ -669,7 +669,8 @@ fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: [f32; 4
     };
     let k = cx.transform_scale();
     let bounds = cx.rect(-d, -d, ow, oh);
-    let quad_fits = cx.axis_aligned() && fits(bounds, corners(outer_radii, k));
+    let quad_fits =
+        cx.axis_aligned() && !cx.has_poly_clip() && fits(bounds, corners(outer_radii, k));
     if let (Some(style), true) = (quad_style, quad_fits) {
         let quad = border_quad(
             bounds,

@@ -92,6 +92,7 @@ pub(crate) fn press_keys(surface: &Rc<Surface>, stroke: &nsh_core::keymap::Keyst
         ctrl: m.ctrl,
         alt: m.alt,
         meta: m.cmd,
+        alt_graph: m.alt_graph,
     };
     let vk = stroke.key.virtual_key().unwrap_or(0);
     let handled = crate::input::window_key(
@@ -105,12 +106,17 @@ pub(crate) fn press_keys(surface: &Rc<Surface>, stroke: &nsh_core::keymap::Keyst
         Some(crate::keys::RawKey::requested(stroke, true)),
     );
     // Unhandled printable keys type their character, as GPUI's input
-    // handler would get it.
+    // handler would get it (including AltGr combinations).
     if !handled
-        && !(modifiers.ctrl || modifiers.alt || modifiers.meta)
+        && (!(modifiers.ctrl || modifiers.alt || modifiers.meta) || modifiers.alt_graph)
         && let Some(ch) = typed(stroke)
     {
-        crate::text_input::char_input(surface, &ch.to_string());
+        let s = ch.to_string();
+        if crate::system::dialog_ime::active(surface) {
+            crate::system::dialog_ime::char_input(surface, &s);
+        } else {
+            crate::text_input::char_input(surface, &s);
+        }
     }
     crate::input::window_key(
         surface,
@@ -157,7 +163,10 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) -> boo
         }
         // Unhandled printable keys type their character, as GPUI's input
         // handler would get it.
-        if down && !handled && !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
+        if down
+            && !handled
+            && (!(modifiers.ctrl || modifiers.alt || modifiers.meta) || modifiers.alt_graph)
+        {
             let ch = match vk {
                 0x20 => Some(' '),
                 // The US layout's character, Shift's for `shift+8` (`*`).
@@ -170,7 +179,12 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) -> boo
                 },
             };
             if let Some(ch) = ch {
-                crate::text_input::char_input(surface, &ch.to_string());
+                let s = ch.to_string();
+                if crate::system::dialog_ime::active(surface) {
+                    crate::system::dialog_ime::char_input(surface, &s);
+                } else {
+                    crate::text_input::char_input(surface, &s);
+                }
             }
         }
     }

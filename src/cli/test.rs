@@ -25,13 +25,7 @@ use std::{
 };
 
 impl Plan {
-    pub(super) fn run(
-        &self,
-        options: &Options,
-        device: Device,
-        config: &Config,
-        port: u16,
-    ) -> Result<()> {
+    pub(super) fn run(&self, options: &Options, device: Device, config: &Config) -> Result<()> {
         fs::create_dir_all(self.work.join("artifacts"))?;
         let lock = fs::File::options()
             .read(true)
@@ -50,7 +44,6 @@ impl Plan {
             work: self.work.clone(),
             bundle: config.id.clone(),
             device,
-            port,
             desktop,
             rust_root: config.rust(),
             verbose: options.verbose,
@@ -127,7 +120,6 @@ struct Hosts {
     app: PathBuf,
     work: PathBuf,
     device: Device,
-    port: u16,
     desktop: bool,
     bundle: String,
     rust_root: bool,
@@ -192,12 +184,11 @@ impl Hosts {
             forward: None,
             closed: AtomicBool::new(false),
         };
-        session.forward = Some(
-            self.device
-                .forward(self.port, session.server.local_addr().port())?,
-        );
+        let host_port = session.server.local_addr().port();
+        session.forward = Some(self.device.forward(host_port, host_port)?);
         self.device.stop(&self.bundle);
-        self.device.start(&self.bundle)?;
+        let dev_url = format!("http://127.0.0.1:{host_port}");
+        self.device.start(&self.bundle, Some(&dev_url))?;
         let deadline = Instant::now() + Duration::from_secs(30);
         while !session.server.has_tester() {
             ensure!(
