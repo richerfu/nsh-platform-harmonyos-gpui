@@ -125,8 +125,8 @@ GPUI 绘制 NSH 视图树并处理输入。[NativeHost](template/entry/src/main/
 - 上方截图来自已签名的 ARM64 调试版 Gallery。行情和聊天回复均为示例数据。
   在 NSH 0.11.0 源码根目录运行 `nsh run examples/gallery --target harmonyos-gpui` 可体验这些页面。
   手机未能加载远程缩略图，因此相册页截图使用了随 HAP 打包的 Gallery 原始缩略图。
-- [设备测试](examples/testing)的 5 项用例均已在 API 26 ARM64 2in1 模拟器上通过，覆盖平台名、多边形命中、局部文本查询、布局树、原生视频、ArkWeb 和子窗口。
-- [TSX 计数器](docs/screenshots/counter.jpeg)和 [Rust 计数器](docs/screenshots/counter-rust.jpeg) 已在模拟器上运行。语音示例已验证到授权弹窗。实际语音识别、HMS 分享、托盘和回收站、OpenHarmony 真机、其他架构及发布签名仍待验证。
+- [设备测试](examples/testing)的 6 项用例均已在 API 26 ARM64 HarmonyOS 2in1 与手机真机上通过，覆盖平台名、多边形命中与裁剪、渐变文本、自定义着色器、模态与导航返回、对话框、局部文本查询、布局树、原生视频、ArkWeb 和子窗口。
+- [TSX 计数器](docs/screenshots/counter.jpeg)和 [Rust 计数器](docs/screenshots/counter-rust.jpeg) 已在真机与模拟器上验证通过。语音示例已验证到授权弹窗。实际语音识别、HMS 分享、托盘和回收站、OpenHarmony 真机、其他架构及发布签名仍待验证。
 
 ## 跟进 NSH
 
