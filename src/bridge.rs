@@ -1,7 +1,7 @@
 //! The ArkTS host owns the native controls. Its callbacks never hold GPUI
 //! objects. Session and target numbers retire stale callbacks across reloads.
 use std::sync::{
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicU32, Ordering},
 };
 
@@ -21,6 +21,7 @@ pub(crate) struct Host {
     pub(crate) session: u32,
     dispatch: Dispatch,
     requests: Mutex<FxHashMap<u32, oneshot::Sender<Value>>>,
+    picks: Mutex<FxHashMap<u32, oneshot::Sender<Vec<crate::services::picker_core::PickedHandle>>>>,
     windows: Mutex<Vec<i64>>,
     pub(crate) web: bool,
     #[cfg(feature = "speech")]
@@ -29,6 +30,35 @@ pub(crate) struct Host {
 
 static CURRENT: Mutex<Option<Arc<Host>>> = Mutex::new(None);
 static NEXT: AtomicU32 = AtomicU32::new(1);
+static LAST_ENV_UPDATE: Mutex<Option<Value>> = Mutex::new(None);
+static LAST_WINDOW_METRICS: LazyLock<Mutex<FxHashMap<i64, Value>>> =
+    LazyLock::new(Default::default);
+#[cfg(feature = "dev")]
+static PENDING_DEV_URL: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn cached_env_update() -> Option<Value> {
+    LAST_ENV_UPDATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn cached_window_metrics() -> Vec<Value> {
+    LAST_WINDOW_METRICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect()
+}
+
+#[cfg(feature = "dev")]
+pub(crate) fn take_dev_url() -> Option<String> {
+    PENDING_DEV_URL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
 
 pub(crate) fn token() -> u32 {
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -69,6 +99,7 @@ pub(crate) fn gpui_connect(
         session,
         dispatch,
         requests: Mutex::default(),
+        picks: Mutex::default(),
         windows: Mutex::new(vec![0]),
         web,
         #[cfg(feature = "speech")]
@@ -82,6 +113,7 @@ pub(crate) fn gpui_connect(
         crate::services::speech::on_session_closed(old.session);
     }
     crate::services::speech::on_session_created(speech);
+    crate::rt::invoke(crate::system::refresh_bridge_capabilities);
     Ok(session)
 }
 
@@ -99,6 +131,7 @@ pub(crate) fn gpui_disconnect(session: u32) {
 pub(crate) fn gpui_windows(session: u32, ids: Vec<i64>) {
     if let Some(host) = host().filter(|h| h.session == session) {
         *host.windows.lock().unwrap_or_else(|e| e.into_inner()) = ids;
+        crate::rt::invoke(crate::window::flush_pending_native);
     }
 }
 
@@ -136,6 +169,33 @@ pub(crate) fn gpui_event(session: u32, target: u32, phase: String, payload: Stri
     let Ok(data) = serde_json::from_str::<Value>(&payload) else {
         return;
     };
+    if phase == "dev-url" {
+        #[cfg(feature = "dev")]
+        if let Some(url) = data["url"].as_str().and_then(crate::hap::normalize_dev_url) {
+            *PENDING_DEV_URL.lock().unwrap_or_else(|e| e.into_inner()) = Some(url);
+            crate::rt::invoke(move || {
+                crate::rt::on_app(move |cx| {
+                    let views: Vec<_> = cx
+                        .windows()
+                        .into_iter()
+                        .filter_map(|handle| handle.downcast::<crate::AppView>())
+                        .collect();
+                    if views.is_empty() {
+                        return;
+                    }
+                    let Some(url) = take_dev_url() else {
+                        return;
+                    };
+                    for handle in views {
+                        let _ = handle.update(cx, |view, _, cx| {
+                            view.connect_dev_server(url.clone(), cx);
+                        });
+                    }
+                });
+            });
+        }
+        return;
+    }
     if phase == "service" {
         if let Some(host) = host().filter(|h| h.session == session) {
             let pending = host
@@ -154,21 +214,137 @@ pub(crate) fn gpui_event(session: u32, target: u32, phase: String, payload: Stri
         crate::services::speech::from_gpui(target, data);
         return;
     }
+    if phase == "env-update" {
+        *LAST_ENV_UPDATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(data.clone());
+    } else if phase == "window-metrics"
+        && let Some(wid) = data["windowId"].as_i64()
+    {
+        let mut map = LAST_WINDOW_METRICS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(wid).or_insert_with(|| json!({ "windowId": wid }));
+        if let (Some(dst), Some(src)) = (entry.as_object_mut(), data.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    } else if phase == "open-url" {
+        if let Some(url) = data["url"].as_str().filter(|s| !s.is_empty()) {
+            let owned = url.to_owned();
+            crate::rt::invoke(move || crate::ohos::deliver_open_url(owned));
+        }
+        return;
+    }
     crate::rt::invoke(move || {
         if host().is_some_and(|h| h.session == session) {
-            if phase == "tray" {
-                if let Some(surface) = crate::surface::Surface::by_key(u64::from(target)) {
-                    let id = data["id"].as_u64().unwrap_or_default() as u32;
-                    let role = data["role"]
-                        .as_str()
-                        .and_then(crate::services::menu_wire::parse_role);
-                    crate::chrome::choose(&surface, id, role);
+            match phase.as_str() {
+                "tray" => {
+                    if let Some(surface) = crate::surface::Surface::by_key(u64::from(target)) {
+                        let id = data["id"].as_u64().unwrap_or_default() as u32;
+                        let role = data["role"]
+                            .as_str()
+                            .and_then(crate::services::menu_wire::parse_role);
+                        crate::chrome::choose(&surface, id, role);
+                    }
                 }
-            } else {
-                crate::native::event(target, &phase, &data);
+                "reopen" => {
+                    crate::chrome::reopen_all();
+                }
+                "env-update" => {
+                    crate::system::apply_host_env_update(&data);
+                }
+                "window-metrics" => {
+                    crate::window::native_metrics(&data);
+                }
+                "notification" => {
+                    if let Some(pressed) = data["pressed"].as_str() {
+                        crate::system::notification_pressed(target, pressed);
+                    }
+                }
+                "quit-system" => {
+                    let token = data["token"].as_u64().unwrap_or_default() as u32;
+                    crate::chrome::system_quit_request(token);
+                }
+                "quit-timeout" => {
+                    let token = data["token"].as_u64().unwrap_or_default() as u32;
+                    crate::chrome::system_quit_timeout(token);
+                }
+                "slots-reset" => {
+                    crate::native::slots_reset();
+                }
+                _ => {
+                    crate::native::event(target, &phase, &data);
+                }
             }
         }
     });
+}
+
+#[derive(serde::Deserialize)]
+struct PickMetaWire {
+    name: String,
+    mime: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+/// Receives picked file descriptors synchronously from ArkTS and duplicates them
+/// before ArkTS closes its `fs.File` handles in `finally`.
+#[napi]
+pub(crate) fn gpui_picked(session: u32, target: u32, fds: Vec<i32>, meta: String) {
+    let Some(host) = host().filter(|h| h.session == session) else {
+        return;
+    };
+    let meta_items: Vec<PickMetaWire> = serde_json::from_str(&meta).unwrap_or_default();
+    let mut handles = Vec::with_capacity(fds.len());
+    for (idx, fd) in fds.into_iter().enumerate() {
+        let m = meta_items.get(idx);
+        let name = m
+            .map(|item| item.name.clone())
+            .unwrap_or_else(|| format!("file_{idx}"));
+        let mime = m.and_then(|item| item.mime.clone());
+        let width = m.and_then(|item| item.width);
+        let height = m.and_then(|item| item.height);
+        if let Ok(handle) =
+            crate::services::picker_core::retain_picked_fd(fd, name, mime, width, height)
+        {
+            handles.push(handle);
+        }
+    }
+    if let Some(tx) = host
+        .picks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&target)
+    {
+        let _ = tx.send(handles);
+    }
+}
+
+pub(crate) async fn pick(
+    mut command: Value,
+) -> Result<Vec<crate::services::picker_core::PickedHandle>, String> {
+    let (tx, rx) = oneshot::channel();
+    let id = token();
+    if let Some(obj) = command.as_object_mut() {
+        obj.insert("target".into(), json!(id));
+    }
+    {
+        let host = host().ok_or("HarmonyOS picker host unavailable")?;
+        host.picks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        if !host.send(command) {
+            host.picks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            return Err("HarmonyOS picker dispatch failed".into());
+        }
+    }
+    rx.await
+        .map_err(|_| "HarmonyOS picker session closed".to_owned())
 }
 
 #[napi]

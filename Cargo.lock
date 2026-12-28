@@ -4556,9 +4556,13 @@ dependencies = [
  "nsh-dev",
  "nsh-engine",
  "nsh-extra",
+ "nsh-package",
  "nsh-testing",
+ "nsh-updater",
+ "ohos-avplayer-binding",
  "ohos-hilog-binding",
  "ohos-net-connection-binding",
+ "ohos-vibrator-binding",
  "openharmony-ability",
  "openharmony-ability-plugin-window",
  "percent-encoding",
@@ -5001,6 +5005,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdb56472a13d86d4fb226ad3987c252a087fb24e336142dcad29a3878c5bd686"
 
 [[package]]
+name = "ohos-avplayer-binding"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca6594bccbb0e70345859f42b9422f4fcb49787f24a8d173273955df6ea5fe6c"
+dependencies = [
+ "log",
+ "ohos-avplayer-sys",
+ "ohos-enum-derive",
+]
+
+[[package]]
+name = "ohos-avplayer-sys"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0232925d838d91f51b8a4d6f938ab5068bd0fe61e46c49362bc23af19ec75124"
+dependencies = [
+ "ohos-native-window-sys",
+]
+
+[[package]]
 name = "ohos-device-binding"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5330,6 +5354,22 @@ checksum = "bf00261d3d3fd5c7adebf8561c5f2febbf032d943225c73754fbddd431b242e4"
 dependencies = [
  "ohos-image-native-sys",
 ]
+
+[[package]]
+name = "ohos-vibrator-binding"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a62fb9393b70d23ec46b8224ac263172334481a7c7831b65eb8a992ca96d650d"
+dependencies = [
+ "ohos-enum-derive",
+ "ohos-vibrator-sys",
+]
+
+[[package]]
+name = "ohos-vibrator-sys"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea214c4bf3b9383eccabdc3c2e73230234cf9ed4aad324025c4c3718db6536f2"
 
 [[package]]
 name = "ohos-vsync-binding"

@@ -60,11 +60,11 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use nsh_core::{
-    Bounds, Color, EdgeInsets, EventKind, EventPayload, ModalConfig, NodeId, PayloadValue, Points,
-    ROOT_ID, ScreenConfig, Size, ViewKind,
+    Bounds, Color, EdgeInsets, EventKind, EventPayload, ModalConfig, NavShader, NodeId,
+    PayloadValue, Points, ROOT_ID, ScreenAnimation, ScreenConfig, Size, ViewKind,
     navigation::{
-        Back, Reported, Stack, Tick, Transitions, back_target, dim, innermost, insets_payload,
-        modal_in_offset, modal_motion, modal_out_offset, pop_offsets, push_offsets, screen_motion,
+        Back, FADE, Reported, SLIDE, Stack, Tick, Transitions, back_target, dim, innermost,
+        insets_payload, modal_in_offset, modal_motion, modal_out_offset, pop_offsets, push_offsets,
         transition_payload,
     },
 };
@@ -188,13 +188,89 @@ fn is_shown(view: &NshView) -> bool {
     }
 }
 
-/// Takes the keyboard focus away from a field inside `view` before it is
-/// concealed or removed: typing must not go to a field nobody sees.
+/// Shared-element screen fade duration (180 ms), matching mobile platforms.
+const SHARED_FADE: Duration = Duration::from_millis(180);
+
+/// Duration and fade flag for screen transitions: mobile (`!desktop`) uses a
+/// horizontal slide for [`ScreenAnimation::Default`], desktop switches at
+/// once, and [`ScreenAnimation::Shared`] uses a 180 ms fade.
+fn screen_motion(
+    animation: ScreenAnimation,
+    desktop: bool,
+    reduce_motion: bool,
+) -> Option<(Duration, bool)> {
+    match animation {
+        ScreenAnimation::None => None,
+        ScreenAnimation::Default => {
+            if desktop {
+                None
+            } else if reduce_motion {
+                Some((FADE, true))
+            } else {
+                Some((SLIDE, false))
+            }
+        }
+        ScreenAnimation::Shared => Some((SHARED_FADE, true)),
+        ScreenAnimation::Fade => Some((FADE, true)),
+        ScreenAnimation::Slide if reduce_motion => Some((FADE, true)),
+        ScreenAnimation::Slide => Some((SLIDE, false)),
+    }
+}
+
+/// Focus saved when a modal is presented and restored when it closes.
+enum SavedFocus {
+    Input(NshView),
+    Key(NshView),
+}
+
+fn save_and_blur_focus(surface: &Rc<Surface>, modal: &NshView) -> Option<SavedFocus> {
+    if let Some(field) = crate::text_input::focused(surface).filter(|f| !is_ancestor(modal, f)) {
+        crate::text_input::blur(&field);
+        return Some(SavedFocus::Input(field));
+    }
+    if let Some(view) = crate::key_focus::focused(surface).filter(|v| !is_ancestor(modal, v)) {
+        crate::key_focus::blur(surface, &view);
+        return Some(SavedFocus::Key(view));
+    }
+    None
+}
+
+fn restore_focus(surface: &Rc<Surface>, saved: Option<SavedFocus>, scope: Option<&NshView>) {
+    let Some(saved) = saved else { return };
+    if crate::text_input::focused(surface).is_some() || crate::key_focus::focused(surface).is_some()
+    {
+        return;
+    }
+    let view = match &saved {
+        SavedFocus::Input(v) | SavedFocus::Key(v) => v,
+    };
+    if !view.attached() {
+        return;
+    }
+    if let Some(scope) = scope
+        && !is_ancestor(scope, view)
+    {
+        return;
+    }
+    match saved {
+        SavedFocus::Input(field) => crate::text_input::focus(&field),
+        SavedFocus::Key(view) => crate::key_focus::focus(surface, &view),
+    }
+}
+
+/// Takes the keyboard focus away from a field or key-focused view inside
+/// `view` before it is concealed or removed: typing must not go to a view
+/// nobody sees.
 fn drop_focus(surface: &Surface, view: &NshView) {
     if let Some(field) = crate::text_input::focused(surface)
         && is_ancestor(view, &field)
     {
         crate::text_input::blur(&field);
+    }
+    if let Some(focused) = crate::key_focus::focused(surface)
+        && is_ancestor(view, &focused)
+    {
+        crate::key_focus::blur(surface, &focused);
     }
 }
 
@@ -224,6 +300,14 @@ fn keep_last(parent: &NshView, tail: &[NshView]) {
 
 fn reduce_motion(surface: &Surface) -> bool {
     surface.environment.get().reduce_motion
+}
+
+fn is_desktop(surface: &Surface) -> bool {
+    surface.environment.get().desktop()
+}
+
+fn is_rtl(surface: &Surface) -> bool {
+    surface.mounter.try_borrow().is_ok_and(|m| m.rtl) || surface.environment.get().rtl
 }
 
 /// The surface's safe-area insets.
@@ -334,6 +418,8 @@ struct ScreenNav {
     backdrop_item: Rc<dyn Hosted>,
     /// The header items the app inserted (only the `header` one shows).
     items: Vec<NshView>,
+    /// Optional custom WGSL transition shader (`MountItem::NavShader`).
+    shader: Option<NavShader>,
     /// The size and insets last reported.
     reported: Reported,
 }
@@ -349,6 +435,7 @@ impl ScreenNav {
             backdrop,
             backdrop_item: Rc::new(Backdrop),
             items: Vec::new(),
+            shader: None,
             reported: Reported::default(),
         }
     }
@@ -421,11 +508,12 @@ struct ModalNav {
     /// The user closed it natively (`closeOnEscape`) and it was reported:
     /// the app's removal only forgets it.
     closed: bool,
+    /// Optional custom WGSL transition shader (`MountItem::NavShader`).
+    shader: Option<NavShader>,
     reported: Reported,
-    /// The field that had the keyboard focus when it was presented: it
-    /// gets it back when the modal closes, as a desktop dialog gives it
-    /// back.
-    restore: Option<NshView>,
+    /// The field or key-focused view that had focus when it was presented:
+    /// restored when the modal closes.
+    restore: Option<SavedFocus>,
 }
 
 impl ModalNav {
@@ -502,12 +590,41 @@ enum Leaving {
     Departed(NshView),
 }
 
+/// Active custom WGSL transition overlay mounted above a stack or modal host.
+struct ShaderOverlay {
+    layer: NshView,
+    overlay: Rc<crate::shader::NavOverlay>,
+}
+
+impl ShaderOverlay {
+    fn mount(parent: &NshView, size: (f32, f32), overlay: Rc<crate::shader::NavOverlay>) -> Self {
+        let layer = layer_view();
+        set_frame(&layer, rect(0.0, 0.0, size.0, size.1));
+        layer.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+        let hosted: Rc<dyn Hosted> = overlay.clone();
+        layer.set_native(&hosted, rect(0.0, 0.0, size.0, size.1));
+        layer.insert_before(parent, None);
+        Self { layer, overlay }
+    }
+
+    fn step(&self) {
+        if self.overlay.step(std::time::Instant::now()) {
+            self.layer.changed();
+        }
+    }
+
+    fn remove(self) {
+        self.layer.unparent();
+    }
+}
+
 enum Motion {
     Push {
         stack: NshView,
         entering: NshView,
         below: Option<NshView>,
         dim: Option<Dim>,
+        shader: Option<ShaderOverlay>,
         fade: bool,
     },
     Pop {
@@ -515,12 +632,14 @@ enum Motion {
         leaving: Leaving,
         below: Option<NshView>,
         dim: Option<Dim>,
+        shader: Option<ShaderOverlay>,
         fade: bool,
         /// The screen the user popped: concealed and reported at the end.
         popped: Option<NodeId>,
     },
     ModalIn {
         view: NshView,
+        shader: Option<ShaderOverlay>,
         fade: bool,
     },
     ModalOut {
@@ -534,6 +653,7 @@ enum Motion {
         view: NshView,
         /// The modal's top edge (it slides down from there).
         top: f32,
+        shader: Option<ShaderOverlay>,
         fade: bool,
     },
 }
@@ -662,21 +782,27 @@ impl Nav {
 
     /// Puts the views of `motion` where they are at eased progress `e`.
     fn apply(surface: &Surface, motion: &Motion, e: f32) {
+        let dir = if is_rtl(surface) { -1.0 } else { 1.0 };
         match motion {
             Motion::Push {
                 stack,
                 entering,
                 below,
                 dim,
+                shader,
                 fade,
             } => {
+                if let Some(shader) = shader {
+                    shader.step();
+                    return;
+                }
                 let (x, below_x) = push_offsets(stack.state().frame.size.width, e);
                 if *fade {
                     set_fade(entering, e);
                 } else {
-                    set_shift(entering, (x.0, 0.0));
+                    set_shift(entering, (x.0 * dir, 0.0));
                     if let Some(below) = below {
-                        set_shift(below, (below_x.0, 0.0));
+                        set_shift(below, (below_x.0 * dir, 0.0));
                     }
                 }
                 if let Some(dim) = dim {
@@ -688,9 +814,14 @@ impl Nav {
                 leaving,
                 below,
                 dim,
+                shader,
                 fade,
                 ..
             } => {
+                if let Some(shader) = shader {
+                    shader.step();
+                    return;
+                }
                 let (x, below_x) = pop_offsets(stack.state().frame.size.width, e);
                 let v = match leaving {
                     Leaving::View(v) | Leaving::Departed(v) => v,
@@ -698,16 +829,20 @@ impl Nav {
                 if *fade {
                     set_fade(v, 1.0 - e);
                 } else {
-                    set_shift(v, (x.0, 0.0));
+                    set_shift(v, (x.0 * dir, 0.0));
                     if let Some(below) = below {
-                        set_shift(below, (below_x.0, 0.0));
+                        set_shift(below, (below_x.0 * dir, 0.0));
                     }
                 }
                 if let Some(dim) = dim {
                     dim.set(1.0 - e);
                 }
             }
-            Motion::ModalIn { view, fade } => {
+            Motion::ModalIn { view, shader, fade } => {
+                if let Some(shader) = shader {
+                    shader.step();
+                    return;
+                }
                 if *fade {
                     set_fade(view, e);
                 } else {
@@ -718,8 +853,16 @@ impl Nav {
                 }
             }
             Motion::ModalOut {
-                layer, top, fade, ..
+                layer,
+                top,
+                shader,
+                fade,
+                ..
             } => {
+                if let Some(shader) = shader {
+                    shader.step();
+                    return;
+                }
                 if *fade {
                     set_fade(layer, 1.0 - e);
                 } else {
@@ -734,7 +877,12 @@ impl Nav {
         Self::apply(surface, &motion, 1.0);
         page_event(surface, &motion, EventKind::TransitionEnd);
         match motion {
-            Motion::Push { stack, dim, .. } => {
+            Motion::Push {
+                stack, dim, shader, ..
+            } => {
+                if let Some(shader) = shader {
+                    shader.remove();
+                }
                 if let Some(dim) = dim {
                     dim.remove();
                 }
@@ -744,9 +892,13 @@ impl Nav {
                 stack,
                 leaving,
                 dim,
+                shader,
                 popped,
                 ..
             } => {
+                if let Some(shader) = shader {
+                    shader.remove();
+                }
                 if let Some(dim) = dim {
                     dim.remove();
                 }
@@ -763,12 +915,23 @@ impl Nav {
                     surface.event(id, EventKind::Dismiss, EventPayload::None);
                 }
             }
-            Motion::ModalIn { view, .. } => {
+            Motion::ModalIn { view, shader, .. } => {
+                if let Some(shader) = shader {
+                    shader.remove();
+                }
                 set_shift(&view, (0.0, 0.0));
                 set_fade(&view, 1.0);
                 surface.event(view.id(), EventKind::Show, EventPayload::None);
             }
-            Motion::ModalOut { dismiss, layer, .. } => {
+            Motion::ModalOut {
+                dismiss,
+                layer,
+                shader,
+                ..
+            } => {
+                if let Some(shader) = shader {
+                    shader.remove();
+                }
                 layer.unparent();
                 if let Some(id) = dismiss {
                     surface.event(id, EventKind::Dismiss, EventPayload::None);
@@ -851,6 +1014,9 @@ impl Nav {
         let leaving_animation = old
             .and_then(|id| self.screens.get(&id))
             .map(|s| s.config.animation);
+        let leaving_shader = old
+            .and_then(|id| self.screens.get(&id))
+            .and_then(|s| s.shader.clone());
         for id in &prev {
             if find(*id).is_none() {
                 self.screens.remove(id);
@@ -881,9 +1047,78 @@ impl Nav {
         } else {
             leaving_animation
         };
-        let Some((duration, fade)) =
-            screen_motion(animation.unwrap_or_default(), reduce_motion(surface))
-        else {
+        let custom_shader = if reduce_motion(surface) {
+            None
+        } else if pushing {
+            self.screens.get(&new).and_then(|s| s.shader.clone())
+        } else {
+            leaving_shader
+        };
+        let below = if pushing { find(old) } else { find(new) };
+        if let Some(nav_shader) = custom_shader {
+            let upper = if pushing {
+                find(new)
+            } else {
+                find(old).or_else(|| departed.clone())
+            };
+            if let Some(overlay) = crate::shader::NavOverlay::new(
+                surface,
+                below.as_ref(),
+                upper.as_ref(),
+                None,
+                frame.size,
+                &nav_shader,
+                !pushing,
+            ) {
+                let overlay = ShaderOverlay::mount(
+                    &stack,
+                    (frame.size.width.0, frame.size.height.0),
+                    overlay,
+                );
+                if pushing {
+                    let Some(entering) = find(new) else { return };
+                    let motion = Motion::Push {
+                        stack,
+                        entering,
+                        below,
+                        dim: None,
+                        shader: Some(overlay),
+                        fade: true,
+                    };
+                    self.start(surface, nav_shader.duration, motion);
+                } else {
+                    let leaving = match find(old) {
+                        Some(v) => Leaving::View(v),
+                        None => {
+                            let Some(view) = departed else {
+                                overlay.remove();
+                                self.settle(surface, stack_id);
+                                return;
+                            };
+                            let layer =
+                                departing_layer(&view, (frame.size.width.0, frame.size.height.0));
+                            Leaving::Departed(layer)
+                        }
+                    };
+                    let motion = Motion::Pop {
+                        stack,
+                        leaving,
+                        below,
+                        dim: None,
+                        shader: Some(overlay),
+                        fade: true,
+                        popped: None,
+                    };
+                    self.start(surface, nav_shader.duration, motion);
+                }
+                return;
+            }
+        }
+        let Some((duration, fade)) = screen_motion(
+            animation.unwrap_or_default(),
+            is_desktop(surface),
+            reduce_motion(surface),
+        ) else {
             // At once: the page still hears it came or went.
             let page = if pushing { find(new) } else { find(old) };
             if let Some(page) = page {
@@ -891,7 +1126,6 @@ impl Nav {
             }
             return;
         };
-        let below = if pushing { find(old) } else { find(new) };
         if let Some(b) = &below {
             set_concealed(surface, b, false);
         }
@@ -903,6 +1137,7 @@ impl Nav {
                 entering,
                 below,
                 dim,
+                shader: None,
                 fade,
             };
             self.start(surface, duration, motion);
@@ -930,6 +1165,7 @@ impl Nav {
                 leaving,
                 below,
                 dim,
+                shader: None,
                 fade,
                 popped: None,
             };
@@ -962,8 +1198,43 @@ impl Nav {
         let find = |id: NodeId| children.iter().find(|c| c.id() == id).cloned();
         let below = st.screens.top().and_then(find);
         let animation = self.screens.get(&top).map(|s| s.config.animation);
+        let custom_shader = if reduce_motion(surface) {
+            None
+        } else {
+            self.screens.get(&top).and_then(|s| s.shader.clone())
+        };
+        if let (Some(nav_shader), Some(leaving)) = (custom_shader, find(top)) {
+            let f = stack.state().frame;
+            if let Some(overlay) = crate::shader::NavOverlay::new(
+                surface,
+                below.as_ref(),
+                Some(&leaving),
+                None,
+                f.size,
+                &nav_shader,
+                true,
+            ) {
+                let overlay =
+                    ShaderOverlay::mount(&stack, (f.size.width.0, f.size.height.0), overlay);
+                let motion = Motion::Pop {
+                    stack,
+                    leaving: Leaving::View(leaving),
+                    below,
+                    dim: None,
+                    shader: Some(overlay),
+                    fade: true,
+                    popped: Some(top),
+                };
+                self.start(surface, nav_shader.duration, motion);
+                return;
+            }
+        }
         match (
-            screen_motion(animation.unwrap_or_default(), reduce_motion(surface)),
+            screen_motion(
+                animation.unwrap_or_default(),
+                is_desktop(surface),
+                reduce_motion(surface),
+            ),
             find(top),
         ) {
             (Some((duration, fade)), Some(leaving)) => {
@@ -976,6 +1247,7 @@ impl Nav {
                     leaving: Leaving::View(leaving),
                     below,
                     dim,
+                    shader: None,
                     fade,
                     popped: Some(top),
                 };
@@ -1032,22 +1304,48 @@ impl Nav {
         let Some(view) = m.view.take() else { return };
         let restore = m.restore.take();
         let window = m.window();
+        let custom_shader = if reduce_motion(surface) {
+            None
+        } else {
+            m.shader.clone()
+        };
         let motion = modal_motion(m.config.animation, reduce_motion(surface));
         let frame = view.state().frame;
-        let leaves = motion.filter(|_| frame.size.width.0 > 0.0 && is_shown(&view));
+        let shown = frame.size.width.0 > 0.0 && is_shown(&view);
+        let leaves = motion.filter(|_| shown);
         // It leaves in the window it showed in.
         let parent = view.parent_view().unwrap_or_else(|| surface.root.clone());
         drop_focus(surface, &view);
         view.unparent();
         set_shift(&view, (0.0, 0.0));
         set_fade(&view, 1.0);
-        if let Some(field) = restore
-            && field.attached()
-            && crate::text_input::focused(surface).is_none()
-            && is_ancestor(&self.focus_scope(surface, window), &field)
-        {
-            // Not while another modal still covers it.
-            crate::text_input::focus(&field);
+        let scope = self.focus_scope(surface, window);
+        restore_focus(surface, restore, Some(&scope));
+        if shown && let Some(nav_shader) = custom_shader {
+            let f = parent.state().frame;
+            if let Some(overlay) = crate::shader::NavOverlay::new(
+                surface,
+                Some(&parent),
+                Some(&view),
+                None,
+                f.size,
+                &nav_shader,
+                true,
+            ) {
+                let shader =
+                    ShaderOverlay::mount(&parent, (f.size.width.0, f.size.height.0), overlay);
+                let layer = departing_layer(&view, (f.size.width.0, f.size.height.0));
+                let motion = Motion::ModalOut {
+                    dismiss: (!reported).then_some(id),
+                    view,
+                    layer,
+                    top: frame.origin.y.0,
+                    shader: Some(shader),
+                    fade: true,
+                };
+                self.start(surface, nav_shader.duration, motion);
+                return;
+            }
         }
         match leaves {
             Some((duration, fade)) => {
@@ -1059,6 +1357,7 @@ impl Nav {
                     view,
                     layer,
                     top: frame.origin.y.0,
+                    shader: None,
                     fade,
                 };
                 self.start(surface, duration, motion);
@@ -1077,12 +1376,51 @@ impl Nav {
             return;
         };
         let Some(view) = m.view.clone() else { return };
+        let custom_shader = if reduce_motion(surface) {
+            None
+        } else {
+            m.shader.clone()
+        };
         // `present` hid it: a fade starts it transparent again, a slide
         // moves it in as it is, without an animation it shows at once.
         set_fade(&view, 1.0);
+        if let Some(nav_shader) = custom_shader {
+            let parent = view.parent_view().unwrap_or_else(|| surface.root.clone());
+            let f = parent.state().frame;
+            if let Some(overlay) = crate::shader::NavOverlay::new(
+                surface,
+                Some(&parent),
+                Some(&view),
+                Some(&view),
+                f.size,
+                &nav_shader,
+                false,
+            ) {
+                let shader =
+                    ShaderOverlay::mount(&parent, (f.size.width.0, f.size.height.0), overlay);
+                self.start(
+                    surface,
+                    nav_shader.duration,
+                    Motion::ModalIn {
+                        view,
+                        shader: Some(shader),
+                        fade: true,
+                    },
+                );
+                return;
+            }
+        }
         match modal_motion(m.config.animation, reduce_motion(surface)) {
             Some((duration, fade)) => {
-                self.start(surface, duration, Motion::ModalIn { view, fade });
+                self.start(
+                    surface,
+                    duration,
+                    Motion::ModalIn {
+                        view,
+                        shader: None,
+                        fade,
+                    },
+                );
             }
             None => surface.event(id, EventKind::Show, EventPayload::None),
         }
@@ -1120,8 +1458,8 @@ impl Nav {
     /// input is handled now.
     fn go_back_to(&mut self, surface: &Rc<Surface>, back_press: bool) -> bool {
         let target = match crate::window::entered(surface) {
-            Some(window) => self.back_target_in(Some(window), false),
-            None => self.back_target(back_press),
+            Some(window) => self.back_target_in(surface, Some(window), false),
+            None => self.back_target(surface, back_press),
         };
         match target {
             Some(Back::Stack(stack)) => self.back(surface, stack),
@@ -1152,14 +1490,25 @@ impl Nav {
 
     /// What going back acts on in the main window (`back_press`: the app
     /// listens to `onBackPress`, and hears it before the stacks).
-    fn back_target(&self, back_press: bool) -> Option<Back> {
-        self.back_target_in(None, back_press)
+    fn back_target(&self, surface: &Surface, back_press: bool) -> Option<Back> {
+        self.back_target_in(surface, None, back_press)
     }
 
     /// What going back acts on in window `window` of the app's own (none:
     /// the main window): its newest modal, else its innermost stack.
-    fn back_target_in(&self, window: Option<NodeId>, back_press: bool) -> Option<Back> {
-        let root = window.and_then(|id| self.windows.iter().find(|w| w.id() == id).cloned());
+    fn back_target_in(
+        &self,
+        surface: &Surface,
+        window: Option<NodeId>,
+        back_press: bool,
+    ) -> Option<Back> {
+        let root = window.and_then(|id| {
+            self.windows
+                .iter()
+                .find(|w| w.id() == id)
+                .cloned()
+                .or_else(|| crate::window::root_view(surface, id))
+        });
         back_target(
             self.newest_modal(window.unwrap_or(ROOT_ID)),
             back_press && window.is_none(),
@@ -1189,8 +1538,19 @@ impl Nav {
             }
         }
         for motion in self.transitions.iter() {
-            if let Motion::ModalOut { layer, .. } = motion {
-                add(layer);
+            match motion {
+                Motion::ModalOut { layer, shader, .. } => {
+                    if let Some(shader) = shader {
+                        add(&shader.layer);
+                    } else {
+                        add(layer);
+                    }
+                }
+                Motion::ModalIn {
+                    shader: Some(shader),
+                    ..
+                } => add(&shader.layer),
+                _ => {}
             }
         }
         for (parent, tail) in tails {
@@ -1303,20 +1663,23 @@ pub(crate) fn removing(surface: &Rc<Surface>, view: &NshView) {
                         .is_some_and(|st| st.screens.top() == Some(id))
                 });
                 if on_top {
-                    let animated = nav
-                        .screens
-                        .get(&id)
-                        .is_none_or(|s| screen_motion(s.config.animation, reduce).is_some());
+                    let desktop = is_desktop(surface);
+                    let animated = nav.screens.get(&id).is_none_or(|s| {
+                        (!reduce && s.shader.is_some())
+                            || screen_motion(s.config.animation, desktop, reduce).is_some()
+                    });
                     nav.keep(&child, animated);
                 }
             }
             ViewKind::Modal => {
-                let presented = nav
-                    .modals
-                    .get(&id)
-                    .and_then(|m| m.view.as_ref().map(|v| (v == &child, m.config.animation)));
-                if let Some((true, animation)) = presented {
-                    let animated = modal_motion(animation, reduce).is_some();
+                let presented = nav.modals.get(&id).and_then(|m| {
+                    m.view
+                        .as_ref()
+                        .map(|v| (v == &child, m.config.animation, m.shader.is_some()))
+                });
+                if let Some((true, animation, has_shader)) = presented {
+                    let animated =
+                        (!reduce && has_shader) || modal_motion(animation, reduce).is_some();
                     nav.keep(&child, animated);
                 }
             }
@@ -1401,6 +1764,21 @@ pub(crate) fn screen_config(surface: &Rc<Surface>, view: &NshView, config: &Scre
     }
 }
 
+/// `MountItem::NavShader`: attaches or clears a custom WGSL transition shader
+/// on a screen or modal.
+pub(crate) fn nav_shader(surface: &Rc<Surface>, view: &NshView, shader: Option<NavShader>) {
+    let mut nav = surface.nav.borrow_mut();
+    match view.kind() {
+        ViewKind::Screen => {
+            nav.screen(view).shader = shader;
+        }
+        ViewKind::Modal => {
+            nav.modals.entry(view.id()).or_default().shader = shader;
+        }
+        _ => {}
+    }
+}
+
 /// `ModalConfig`.
 pub(crate) fn modal_config(surface: &Rc<Surface>, view: &NshView, config: &ModalConfig) {
     let mut nav = surface.nav.borrow_mut();
@@ -1431,13 +1809,9 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
         |m| matches!(m, Motion::ModalOut { view: v, .. } if v == view),
     );
     let m = nav.modals.entry(id).or_default();
-    // The field being typed in under the modal leaves it (until the modal
-    // closes); one of the modal's own keeps it.
-    let field = crate::text_input::focused(surface).filter(|f| !is_ancestor(view, f));
-    if let Some(field) = &field {
-        crate::text_input::blur(field);
-    }
-    m.restore = field;
+    // The field or key-focused view under the modal leaves focus (until the
+    // modal closes); one of the modal's own keeps it.
+    m.restore = save_and_blur_focus(surface, view);
     m.view = Some(view.clone());
     m.closed = false;
     m.reported = Reported::default();
@@ -1491,12 +1865,7 @@ pub(crate) fn release(surface: &Rc<Surface>, view: &NshView) {
     drop(nav);
     view.unparent();
     set_fade(view, 1.0);
-    if let Some(field) = restore
-        && field.attached()
-        && crate::text_input::focused(surface).is_none()
-    {
-        crate::text_input::focus(&field);
-    }
+    restore_focus(surface, restore, None);
 }
 
 /// A modal was removed: dismiss it.

@@ -11,8 +11,12 @@
 /// The platform name shared by HarmonyOS apps using GPUI or ArkUI.
 pub const PLATFORM: &str = "harmonyos";
 mod bridge;
+mod dialog_policy;
 mod hap;
+mod quit_request;
 mod services;
+mod web_downloads;
+mod web_policy;
 mod web_wire;
 pub use bridge::{ShareOutcome, ShareRequest, share};
 mod ohos;
@@ -22,11 +26,14 @@ pub use ohos::{OpenHarmonyApp, init_logging, launch, run_app};
 mod access;
 #[cfg(feature = "dev")]
 mod agent;
+mod altgr;
 mod animation;
 mod app;
+mod audio;
 mod beyond;
 mod canvas;
 mod chrome;
+mod clip_poly;
 mod decor;
 #[cfg(feature = "dev")]
 pub mod dev;
@@ -34,6 +41,7 @@ mod events;
 mod file_drop;
 mod geom;
 mod image;
+mod ime_edit;
 mod input;
 mod key_focus;
 mod keymap;
@@ -56,6 +64,7 @@ mod text_input;
 mod transition;
 mod view;
 mod window;
+mod window_wire;
 
 pub use gpui;
 pub use nsh_base::{Theme, ThemeError};

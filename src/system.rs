@@ -1,32 +1,40 @@
-//! Surface environment, clipboard, file pickers and in-surface dialogs.
-//! GPUI provides lifecycle, appearance and viewport updates. Ability
-//! configuration supplies the language and system font scale.
+//! Surface environment, async clipboard, native pickers/file requests, audio,
+//! notifications, haptics, system commands and in-surface dialogs.
 
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use gpui::{
     AnyWindowHandle, Context, FontWeight, Hsla, SharedString, TextAlign, TextRun, Window,
-    WindowAppearance, px,
+    WindowAppearance, WindowTextSystem, px,
 };
 use nsh_core::{
     AlertDialogRequest, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
     PayloadValue, Points, ROOT_ID,
-    platform::{Appearance, clipboard},
+    element::PropEnum as _,
+    notifications::{NotificationCommand, NotificationEvent},
+    platform::{Appearance, HourCycle, clipboard},
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, Languages, Lifecycle, Locale, LocaleSettings, TimeZone,
 };
+use serde_json::json;
 
 use crate::{
     app::AppView,
+    dialog_policy::{self, DialogInputState},
     geom::rect,
     input::{Cursor, KeyEvent, PointerKind},
     render::{DrawCx, border_quad, corners},
+    services::picker_core,
     surface::{Next, Surface},
-    view::{Hosted, ItemPointer},
+    view::{Hosted, ItemPointer, NshView},
 };
 
 /// Fades of overlays, in seconds.
@@ -34,14 +42,35 @@ const FADE_IN: f64 = 0.167;
 const FADE_OUT: f64 = 0.12;
 
 /// Virtual keys a dialog answers ([`crate::keys`] maps GPUI's to them).
+const VK_BACK: u16 = 0x08;
 const VK_TAB: u16 = 0x09;
 const VK_RETURN: u16 = 0x0D;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_SPACE: u16 = 0x20;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
 const VK_LEFT: u16 = 0x25;
 const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
+const VK_DELETE: u16 = 0x2E;
+const VK_A: u16 = 0x41;
+const VK_C: u16 = 0x43;
+const VK_V: u16 = 0x56;
+const VK_X: u16 = 0x58;
+
+static WAKE_BOUND: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Default)]
+struct HostEnvData {
+    locales: Vec<String>,
+    region: String,
+    is_24_hour_clock: Option<bool>,
+    time_zone: String,
+    font_size_scale: Option<f32>,
+    screen_reader: bool,
+    reduce_motion: bool,
+}
 
 thread_local! {
     /// The system appearance a test switched to (`nsh test --target`).
@@ -52,6 +81,10 @@ thread_local! {
     static OVERLAYS: RefCell<Vec<Overlay>> = const { RefCell::new(Vec::new()) };
     /// Numbers overlays, to find them again from deferred calls.
     static NEXT_SERIAL: Cell<u64> = const { Cell::new(1) };
+    /// Latest HarmonyOS system configuration pushed from ArkTS `NativeHost`.
+    static HOST_ENV: RefCell<Option<HostEnvData>> = const { RefCell::new(None) };
+    /// Surface key currently listening for notification taps.
+    static NOTIFICATION_LISTENER: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 // ---------------------------------------------------------------------------
@@ -93,6 +126,52 @@ struct Settings {
     os_version: (u16, u16),
 }
 
+/// Receives real HarmonyOS i18n, fontSizeScale, accessibility and configuration
+/// updates pushed from `NativeHost.ets`.
+pub(crate) fn apply_host_env_update(data: &serde_json::Value) {
+    let locales = data["locales"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let region = data["region"].as_str().unwrap_or_default().to_owned();
+    let is_24_hour_clock = data["is24HourClock"].as_bool();
+    let time_zone = data["timeZone"].as_str().unwrap_or_default().to_owned();
+    let font_size_scale = data["fontSizeScale"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(crate::viewport::font_scale);
+    let screen_reader = data["screenReader"].as_bool().unwrap_or(false);
+    let reduce_motion = data["reduceMotion"].as_bool().unwrap_or(false);
+
+    HOST_ENV.with(|cell| {
+        *cell.borrow_mut() = Some(HostEnvData {
+            locales,
+            region,
+            is_24_hour_clock,
+            time_zone,
+            font_size_scale,
+            screen_reader,
+            reduce_motion,
+        });
+    });
+
+    let surfaces: Vec<Rc<Surface>> = WATCHED.with(|w| {
+        let mut w = w.borrow_mut();
+        w.retain(|w| w.surface.strong_count() > 0);
+        w.iter().filter_map(|w| w.surface.upgrade()).collect()
+    });
+    for surface in surfaces {
+        update(&surface);
+        surface.invalidate();
+    }
+}
+
 /// Makes the system look dark (or light) from now on (`nsh test
 /// --target`'s color scheme).
 #[cfg(feature = "dev")]
@@ -111,16 +190,13 @@ pub(crate) fn simulate_system_scheme(dark: bool) {
     for surface in surfaces {
         update(&surface);
         surface.invalidate();
-        // Every window of the app's own draws again, its frame in the
-        // scheme unless its `colorScheme` fixes one.
         crate::window::scheme_simulated(&surface);
     }
 }
 
-/// A surface's window was activated or deactivated, or shown or hidden:
-/// every surface follows, as whether the app is the active one depends on
-/// all of their windows.
-fn lifecycle_changed() {
+/// A surface's window (or one of its child `<Window>`s) was activated,
+/// deactivated, shown or hidden: every surface follows.
+pub(crate) fn lifecycle_changed() {
     let surfaces: Vec<Rc<Surface>> = WATCHED.with(|w| {
         let mut w = w.borrow_mut();
         w.retain(|w| w.surface.strong_count() > 0);
@@ -133,17 +209,19 @@ fn lifecycle_changed() {
     }
 }
 
-/// The app's state as `surface` sees it; `current` while it is not
-/// watched.
+/// The app's state as `surface` sees it; `current` while it is not watched.
+/// Considers both the main window and any open child `<Window>`.
 fn lifecycle(surface: &Surface, current: Lifecycle) -> Lifecycle {
+    let child_active = crate::window::any_active(surface);
+    let child_visible = crate::window::any_visible(surface);
     WATCHED.with(|w| {
         let w = w.borrow();
         let Some(this) = w.iter().find(|w| w.key == surface.key()) else {
             return current;
         };
-        if !this.visible {
+        if !this.visible && !child_visible {
             Lifecycle::Background
-        } else if w.iter().any(|w| w.active && w.surface.strong_count() > 0) {
+        } else if child_active || w.iter().any(|w| w.active && w.surface.strong_count() > 0) {
             Lifecycle::Active
         } else {
             Lifecycle::Inactive
@@ -183,14 +261,36 @@ pub(crate) fn window_background(surface: &Surface) -> Color {
     }
 }
 
+fn ensure_system_wake_observed(cx: &mut gpui::App) {
+    if WAKE_BOUND.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    cx.on_system_wake(|cx| {
+        let surfaces: Vec<Rc<Surface>> = WATCHED.with(|w| {
+            let mut w = w.borrow_mut();
+            w.retain(|w| w.surface.strong_count() > 0);
+            w.iter().filter_map(|w| w.surface.upgrade()).collect()
+        });
+        for surface in surfaces {
+            let mut env = surface.environment.get();
+            env.wake_count = env.wake_count.wrapping_add(1);
+            surface.set_environment(env);
+            surface.invalidate();
+        }
+        crate::rt::flush(cx);
+    })
+    .detach();
+}
+
 /// Reads the environment of `surface`, shown in `window`, and keeps it
-/// current: the window's appearance changes are followed as they happen
-/// (not only when the surface is drawn next).
+/// current: appearance, activation, visibility, live network monitor, and
+/// system wake events.
 pub(crate) fn watch_environment(
     surface: &Rc<Surface>,
     window: &mut Window,
     cx: &mut Context<AppView>,
 ) {
+    ensure_system_wake_observed(cx);
     WATCHED.with(|w| {
         let mut w = w.borrow_mut();
         w.retain(|w| w.surface.strong_count() > 0);
@@ -205,6 +305,12 @@ pub(crate) fn watch_environment(
             visible: window.is_visible(),
         });
     });
+    let net_handle = crate::services::network_monitor::register_surface(surface.key());
+    *surface.network_sub.borrow_mut() = Some(net_handle);
+    let mut env = surface.environment.get();
+    env.network = crate::services::network_monitor::current_network();
+    surface.set_environment(env);
+
     crate::text_input::window_visibility(surface, window.is_visible());
     cx.observe_window_appearance(window, |view, window, cx| {
         let surface = view.surface().clone();
@@ -216,8 +322,6 @@ pub(crate) fn watch_environment(
         let active = window.is_window_active();
         with_watched(view.surface().key(), |w| w.active = active);
         lifecycle_changed();
-        // What GPUI reports no change of (the time zone) is read again as
-        // the user comes back.
         if active {
             update(view.surface());
         }
@@ -233,7 +337,36 @@ pub(crate) fn watch_environment(
     })
     .detach();
 
+    if HOST_ENV.with(|c| c.borrow().is_none())
+        && let Some(cached) = crate::bridge::cached_env_update()
+    {
+        apply_host_env_update(&cached);
+    }
+    for metrics in crate::bridge::cached_window_metrics() {
+        crate::window::native_metrics(&metrics);
+    }
     update(surface);
+}
+
+/// Refreshes bridge-backed capability flags (`env.web_*`) on every live
+/// surface when `gpui_connect` attaches after `Surface::new`.
+pub(crate) fn refresh_bridge_capabilities() {
+    let web = crate::bridge::host().is_some_and(|h| h.web);
+    for surface in Surface::all_live() {
+        let mut env = surface.environment.get();
+        if env.web_views != web
+            || env.web_input != web
+            || env.web_evaluate != web
+            || env.webview_requests != web
+        {
+            env.web_views = web;
+            env.web_input = web;
+            env.web_evaluate = web;
+            env.webview_requests = web;
+            surface.set_environment(env);
+            surface.invalidate();
+        }
+    }
 }
 
 /// The surface fills a window of its own (the standalone app): the app's
@@ -264,7 +397,6 @@ pub(crate) fn window_prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &m
             w.forced = Some(appearance);
             appearance
         });
-        // A forced window's appearance is the app's, not the system's.
         let follows = !w.owns_window || appearance == Appearance::System;
         let changed = follows && std::mem::replace(&mut w.system_dark, dark) != dark;
         (changed, force)
@@ -279,11 +411,12 @@ pub(crate) fn window_prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &m
         });
     }
     let mut env = surface.environment.get();
-    let safe = window.insets().safe_area;
+    let insets = window.insets();
+    let safe = insets.safe_area;
     let visual = window.visual_viewport_bounds();
     let viewport = window.viewport_size();
     let (x, y) = surface.origin.get();
-    let area = crate::viewport::overlap(
+    let area = crate::viewport::overlap_with_ime(
         [x, y, env.window.width.0, env.window.height.0],
         [viewport.width.into(), viewport.height.into()],
         [
@@ -293,6 +426,7 @@ pub(crate) fn window_prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &m
             safe.left.into(),
         ],
         visual.bottom().into(),
+        insets.ime.bottom.into(),
     );
     env.safe_area = Edges {
         top: Points(area[0]),
@@ -301,6 +435,7 @@ pub(crate) fn window_prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &m
         left: Points(area[3]),
     };
     env.keyboard_height = Points(area[4]);
+    env.keyboard_duration = crate::viewport::keyboard_duration(env.desktop(), env.reduce_motion);
     surface.set_environment(env);
     if changed {
         update(surface);
@@ -310,6 +445,9 @@ pub(crate) fn window_prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &m
 /// The environment changed (from the system, the app or a test): the
 /// root's background follows its scheme.
 pub(crate) fn environment_applied(surface: &Surface) {
+    if let Some(cfg) = surface.status_bar.get() {
+        apply_status_bar(surface, cfg);
+    }
     surface.invalidate();
 }
 
@@ -333,7 +471,6 @@ pub(crate) fn host_appearance_changed(surface: &Surface) {
 /// Writes the system's settings and the surface's own values into its
 /// environment.
 fn update(surface: &Surface) {
-    // An embedding app's appearance stands in for the system's.
     let system_dark = surface
         .host_dark
         .get()
@@ -353,15 +490,16 @@ fn update(surface: &Surface) {
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
     env.os_version = settings.os_version;
-
     env.lifecycle = lifecycle(surface, env.lifecycle);
+    if let Some(host) = crate::bridge::host() {
+        env.web_views = host.web;
+        env.web_input = host.web;
+        env.web_evaluate = host.web;
+        env.webview_requests = host.web;
+    }
     surface.set_environment(env);
 }
 
-/// The time zone on POSIX systems: the zone `TZ` names (`GMT`,
-/// `Europe/Berlin`: the process's local times follow it; a POSIX rule such
-/// as `CET-1CEST` names none), else the zone `/etc/localtime` links to, else
-/// `/etc/timezone`'s; `UTC` when none says ([`TimeZone::posix`]).
 #[cfg_attr(windows, allow(dead_code))]
 fn posix_time_zone() -> TimeZone {
     TimeZone::posix(std::env::var("TZ").ok().as_deref(), || {
@@ -388,350 +526,403 @@ fn rtl_language(tag: &str) -> bool {
 
 // ---------------------------------------------------------------------------
 // Device configuration
+
 fn settings(surface: &Surface) -> Settings {
     let config = surface
         .ability
         .as_ref()
         .map(|app| app.config())
         .unwrap_or_default();
-    let locale = Locale::parse(&config.language).unwrap_or_default();
+    let host = HOST_ENV.with(|cell| cell.borrow().clone());
+
+    let host_languages = host
+        .as_ref()
+        .and_then(|h| Languages::parse(h.locales.iter().map(String::as_str)));
+    let base_locale = host_languages
+        .map(|l| l.first())
+        .or_else(|| Locale::parse(&config.language))
+        .unwrap_or_default();
+
+    // If i18n reported a separate system region (e.g., "CN" with "en"), enrich
+    // a bare language tag so LocaleSettings picks the right region defaults.
+    let locale = if let Some(region) = host
+        .as_ref()
+        .map(|h| h.region.trim())
+        .filter(|r| !r.is_empty())
+        && !base_locale.as_str().contains('-')
+    {
+        Locale::parse(&format!("{}-{region}", base_locale.as_str())).unwrap_or(base_locale)
+    } else {
+        base_locale
+    };
+
     let mut locale_settings = LocaleSettings::of(locale);
-    locale_settings.languages = Languages::one(locale);
-    locale_settings.time_zone = posix_time_zone();
+    locale_settings.languages = match host_languages {
+        Some(langs) => langs.preferring(locale),
+        None => Languages::one(locale),
+    };
+    if let Some(is_24) = host.as_ref().and_then(|h| h.is_24_hour_clock) {
+        locale_settings.hour_cycle = if is_24 {
+            HourCycle::H24
+        } else {
+            HourCycle::H12
+        };
+    }
+    locale_settings.time_zone = host
+        .as_ref()
+        .and_then(|h| TimeZone::parse(h.time_zone.trim()))
+        .unwrap_or_else(posix_time_zone);
+
+    let font_scale = host
+        .as_ref()
+        .and_then(|h| h.font_size_scale)
+        .unwrap_or_else(|| crate::viewport::font_scale(config.font_size_scale));
+    let reduce_motion = host.as_ref().is_some_and(|h| h.reduce_motion);
+    let screen_reader = host.as_ref().is_some_and(|h| h.screen_reader);
+
     Settings {
-        font_scale: crate::viewport::font_scale(config.font_size_scale),
-        reduce_motion: false,
+        font_scale,
+        reduce_motion,
         rtl: rtl_language(locale.as_str()),
-        screen_reader: false,
+        screen_reader,
         locale,
         locale_settings,
         os_version: (openharmony_ability::version::sdk_api_version() as u16, 0),
     }
 }
 
-// Commands
+// ---------------------------------------------------------------------------
+// Async Clipboard Helpers
 
-/// A command not addressed to a kind of view.
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
-    match command {
-        Command::Dialog(dialog) => show_dialog(surface, dialog),
-        Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
-        // GPUI's clipboard items hold no HTML: the text only.
-        Command::SetClipboard(text) | Command::SetClipboardItem(nsh_core::element::ClipboardItem { text, .. }) => {
-            let text = text.clone();
-            crate::rt::on_app(move |cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            });
-        }
-        Command::ReadClipboard { id, has_only } => {
-            let (key, id, has_only) = (surface.key(), *id, *has_only);
-            crate::rt::on_app(move |cx| {
-                let text = cx.read_from_clipboard().and_then(|item| item.text());
-                let has = text.is_some();
-                let text = if has_only { None } else { text };
-                if let Some(surface) = Surface::by_key(key) {
-                    surface.event(
-                        ROOT_ID,
-                        EventKind::Clipboard,
-                        clipboard_answer(id, has, text),
-                    );
-                }
-            });
-        }
-        Command::SetClipboardImage(uri) => set_clipboard_image(uri),
-        Command::ReadClipboardImage { id, has_only } => {
-            read_clipboard_image(surface.key(), *id, *has_only)
-        }
-        Command::OpenUrl { id, url } => {
-            let (key, id, url) = (surface.key(), *id, url.clone());
-            crate::rt::on_app(move |cx| {
-                // GPUI hands it to the system's opener (`NSWorkspace`,
-                // `ShellExecuteW`, the desktop portal / `xdg-open`) and
-                // reports nothing back: it went out.
-                cx.open_url(&url);
-                if let Some(surface) = Surface::by_key(key) {
-                    surface.event(
-                        ROOT_ID,
-                        EventKind::OpenUrl,
-                        EventPayload::Map(vec![
-                            ("id", PayloadValue::Number(id as f64)),
-                            ("opened", PayloadValue::Bool(true)),
-                        ]),
-                    );
-                }
-            });
-        }
-        Command::ReadClipboardFiles { id } => {
-            let (key, id) = (surface.key(), *id);
-            crate::rt::on_app(move |cx| {
-                let files: Vec<String> = cx
-                    .read_from_clipboard()
-                    .into_iter()
-                    .flat_map(|item| item.into_entries())
-                    .filter_map(|entry| match entry {
-                        gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths),
-                        _ => None,
-                    })
-                    .flat_map(|paths| paths.paths().to_vec())
-                    .filter(|path| path.is_absolute())
-                    .map(|path| clipboard::file_url(&path.to_string_lossy()))
-                    .collect();
-                if let Some(surface) = Surface::by_key(key) {
-                    surface.event(
-                        ROOT_ID,
-                        EventKind::Clipboard,
-                        clipboard::files_answer(id, &files),
-                    );
-                }
-            });
-        }
-        Command::PickImages { id, request } => pick_images(surface, *id, *request),
-        Command::PickFiles { id, request } => pick_files(surface, *id, request.clone()),
-        Command::FileRequest { id, request } => file_request(surface, *id, request),
-        Command::RenderCanvas {
-            id,
-            drawing,
-            width,
-            height,
-            scale,
-            format,
-        } => crate::canvas::render_offscreen(
-            surface,
-            *id,
-            drawing.clone(),
-            (*width, *height),
-            *scale,
-            *format,
-        ),
-        Command::ExitApp => {
-            // The window goes after the batch is applied (closing it stops
-            // the surface). An embedded surface closes the window it is in,
-            // as the app leaving would.
-            let window = with_watched(surface.key(), |w| w.window).flatten();
-            if let Some(window) = window {
-                crate::rt::on_app(move |cx| {
-                    let _ = window.update(cx, |_, window, _| window.remove_window());
-                });
-            }
-        }
-        Command::Announce(text) => crate::access::announce(surface, text),
-        Command::PerfMonitor(on) => surface.set_stats(*on),
-        // The status bar is a phone's; layout animations arrive as mount
-        // items. `Back` and `Desktop` are routed by the mounter.
-        Command::StatusBar(_)
-        | Command::SetStatusBar(_)
-        | Command::LayoutAnimation(_)
-        | Command::CancelPress
-        // The caret stays where the focus before it put it.
-        | Command::SetSelectionAt(_)
-        // The app's address: this platform keeps none.
-        | Command::SetAppUrl(_)
-        | Command::PushAppUrl(_)
-        | Command::MediaSession(_) => {}
-        // The app's design tokens, for the platform's own controls: the
-        // dialogs drawn here keep the Windows backend's colors and the
-        // system's accent (`Palette`), the menus and title row their own
-        // (`chrome::Theme`), and the app's views already have the tokens
-        // resolved.
-        Command::Tokens(_) => {}
-        other => nsh_core::platform::warn_unsupported("gpui", &other),
-    }
+fn pasted_image(image: gpui::Image) -> nsh_core::PastedFile {
+    nsh_core::PastedFile::new(
+        format!("image.{}", image.format.extension()),
+        image.format.mime_type(),
+        image.bytes,
+    )
 }
 
-/// The answer to `Clipboard.readText` / `hasString` read `id`.
-fn clipboard_answer(id: u32, has: bool, text: Option<String>) -> EventPayload {
+fn paste_from_gpui_item(
+    item: Option<gpui::ClipboardItem>,
+    max_bytes: Option<u64>,
+) -> nsh_core::PasteEvent {
+    let text = item.as_ref().and_then(|i| i.text()).unwrap_or_default();
+    let mut paste = nsh_core::PasteEvent::new(text);
+    for entry in item.into_iter().flat_map(|item| item.into_entries()) {
+        match entry {
+            gpui::ClipboardEntry::Image(image) => {
+                let len = image.bytes.len() as u64;
+                if max_bytes.is_some_and(|limit| len > limit) {
+                    paste.too_large.push(nsh_core::PastedFile::too_large(
+                        format!("image.{}", image.format.extension()),
+                        image.format.mime_type(),
+                        len,
+                    ));
+                } else {
+                    paste.files.push(pasted_image(image));
+                }
+            }
+            gpui::ClipboardEntry::ExternalPaths(paths) => paste.uris.extend(
+                paths
+                    .paths()
+                    .iter()
+                    .filter(|path| path.is_absolute())
+                    .map(|path| clipboard::file_url(&path.to_string_lossy())),
+            ),
+            _ => {}
+        }
+    }
+    paste
+}
+
+fn paste_from_host_reply(reply: &serde_json::Value) -> Option<nsh_core::PasteEvent> {
+    if reply["denied"].as_bool() == Some(true) {
+        return None;
+    }
+    let text = reply["text"].as_str().unwrap_or_default().to_owned();
+    let mut paste = nsh_core::PasteEvent::new(text);
+    if let Some(html) = reply["html"].as_str()
+        && !html.is_empty()
+    {
+        paste.html = html.to_owned();
+    }
+    if let Some(files) = reply["files"].as_str() {
+        for line in files.lines() {
+            if !line.is_empty() {
+                paste.uris.push(line.to_owned());
+            }
+        }
+    }
+    if let Some(uri) = reply["uri"].as_str()
+        && let Some((mime, bytes)) = clipboard::decode_data_uri(uri)
+    {
+        let ext = match mime {
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => "png",
+        };
+        paste.files.push(nsh_core::PastedFile::new(
+            format!("image.{ext}"),
+            mime,
+            bytes,
+        ));
+    } else if let Some(too_large) = reply["tooLarge"].as_u64() {
+        paste.too_large.push(nsh_core::PastedFile::too_large(
+            "image.png",
+            "image/png",
+            too_large,
+        ));
+    }
+    Some(paste)
+}
+
+/// Checks asynchronously whether pasteboard holds pasteable content without
+/// showing a paste confirmation prompt.
+pub(crate) fn has_paste_async(
+    cx: &mut gpui::App,
+    include_media: bool,
+    on_done: impl FnOnce(bool) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        let mut has = crate::bridge::service(json!({ "op": "clipboard-has-text" }))
+            .await
+            .ok()
+            .and_then(|v| v["has"].as_bool())
+            .unwrap_or(false);
+        if !has && include_media {
+            has = crate::bridge::service(json!({ "op": "clipboard-has-image" }))
+                .await
+                .ok()
+                .and_then(|v| v["has"].as_bool())
+                .unwrap_or(false);
+        }
+        cx.update(move |cx| {
+            on_done(has);
+            crate::rt::flush(cx);
+        });
+    })
+    .detach();
+}
+
+/// Reads pasteboard content asynchronously. When `MIMETYPE_TEXT_HTML` is
+/// present on the system pasteboard, uses ArkTS `NativeClipboard` first so
+/// rich HTML content is preserved; otherwise reads through GPUI's async
+/// clipboard API and falls back to `NativeClipboard` (`PasteButton`) on denial.
+pub(crate) fn read_paste_async(
+    cx: &mut gpui::App,
+    max_bytes: Option<u64>,
+    on_done: impl FnOnce(Option<nsh_core::PasteEvent>) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        let has_html = crate::bridge::service(json!({ "op": "clipboard-has-html" }))
+            .await
+            .ok()
+            .and_then(|v| v["has"].as_bool())
+            .unwrap_or(false);
+        let paste = if has_html {
+            let mut req = json!({ "op": "clipboard-paste" });
+            if let Some(limit) = max_bytes {
+                req["maxBytes"] = json!(limit);
+            }
+            match crate::bridge::service(req).await {
+                Ok(reply) => paste_from_host_reply(&reply),
+                Err(_) => {
+                    let read = cx.update(|cx| cx.read_from_clipboard_async());
+                    read.await
+                        .ok()
+                        .map(|item| paste_from_gpui_item(item, max_bytes))
+                }
+            }
+        } else {
+            let read = cx.update(|cx| cx.read_from_clipboard_async());
+            match read.await {
+                Ok(item) => Some(paste_from_gpui_item(item, max_bytes)),
+                Err(gpui::ClipboardReadError::Denied(_)) => {
+                    let mut req = json!({ "op": "clipboard-paste" });
+                    if let Some(limit) = max_bytes {
+                        req["maxBytes"] = json!(limit);
+                    }
+                    crate::bridge::service(req)
+                        .await
+                        .ok()
+                        .and_then(|reply| paste_from_host_reply(&reply))
+                }
+                Err(_) => None,
+            }
+        };
+        cx.update(move |cx| {
+            on_done(paste);
+            crate::rt::flush(cx);
+        });
+    })
+    .detach();
+}
+
+fn clipboard_answer(id: u32, has: bool, text: Option<String>, denied: bool) -> EventPayload {
     let mut fields = vec![
         ("id", PayloadValue::Number(id as f64)),
         ("has", PayloadValue::Bool(has)),
     ];
+    if denied {
+        fields.push(("denied", PayloadValue::Bool(true)));
+    }
     if let Some(text) = text {
         fields.push(("text", PayloadValue::Str(text)));
     }
     EventPayload::Map(fields)
 }
 
-/// `Clipboard.writeImage`: the image of a `data:` URI on GPUI's clipboard,
-/// in its own format when GPUI knows it.
-/// `Picker.pickImages`: GPUI's open dialog. It filters nothing, so the
-/// files whose extension the request does not take are left out; they are
-/// read as they are, on a thread of their own (no scaling or conversion
-/// here: `nsh_core::picker::read_files`).
-fn pick_images(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::PickRequest) {
-    let mut control = None;
-    surface.control(|c| control = Some(c.clone()));
-    let Some(control) = control else { return };
-    crate::rt::on_app(move |cx| {
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: request.multiple(),
-            prompt: None,
-        });
-        cx.spawn(async move |_| {
-            let paths = paths
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .unwrap_or_default();
-            let extensions = nsh_core::picker::dialog_extensions(&request);
-            let paths: Vec<_> = paths
-                .into_iter()
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| extensions.contains(&e.to_ascii_lowercase().as_str()))
-                })
-                .collect();
-            std::thread::spawn(move || {
-                let files = nsh_core::picker::read_files(&paths, &request);
-                control.dispatch_event(
-                    ROOT_ID,
-                    EventKind::Pick,
-                    EventPayload::Picked { id, files },
-                );
-            });
-        })
-        .detach();
-    });
+fn clipboard_denied_answer(id: u32) -> EventPayload {
+    EventPayload::Map(vec![
+        ("id", PayloadValue::Number(id as f64)),
+        ("has", PayloadValue::Bool(false)),
+        ("denied", PayloadValue::Bool(true)),
+    ])
 }
 
-/// `Picker.pickFiles`: GPUI's open dialog. It filters nothing, so the files
-/// whose extension the request does not take are left out; they are read on
-/// a thread of their own.
-fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePickRequest) {
-    let mut control = None;
-    surface.control(|c| control = Some(c.clone()));
-    let Some(control) = control else { return };
-    crate::rt::on_app(move |cx| {
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: request.multiple(),
-            prompt: None,
-        });
-        cx.spawn(async move |_| {
-            let paths: Vec<_> = paths
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|p| nsh_core::file_dialog::passes(&request.filters, p))
-                .collect();
-            std::thread::spawn(move || {
-                let files = nsh_core::picker::read_picked_files(&paths, &request);
-                control.dispatch_event(
-                    ROOT_ID,
-                    EventKind::Pick,
-                    EventPayload::Picked { id, files },
-                );
-            });
-        })
-        .detach();
-    });
+/// Puts `text` on the clipboard.
+pub(crate) fn set_clipboard_text(text: &str) -> bool {
+    set_clipboard_item(text, None)
 }
 
-/// A request on local paths ([`nsh_core::file_dialog`]): GPUI's open and
-/// save prompts (which take no title, filters or starting folder for
-/// picks, so the files whose extension the dialog does not take are left
-/// out), `open_with_system` and `reveal_path`, which report nothing back
-/// (only a path that is not there fails). GPUI has no trash.
-fn file_request(surface: &Rc<Surface>, id: u32, request: &nsh_core::file_dialog::FileRequest) {
-    use nsh_core::file_dialog::{self, FileRequest, OpenDialogKind};
-    let mut control = None;
-    surface.control(|c| control = Some(c.clone()));
-    let Some(control) = control else { return };
-    let request = request.clone();
+/// Puts `text` (and optional `html` representation via `@ohos.pasteboard`) on
+/// the system clipboard without racing plain-text and rich-HTML writes.
+pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
+    let text_owned = text.to_owned();
+    let html_owned = html.filter(|h| !h.is_empty()).map(str::to_owned);
     crate::rt::on_app(move |cx| {
-        let answer =
-            move |payload| control.dispatch_event(ROOT_ID, EventKind::FileRequest, payload);
-        let missing = |path: &std::path::Path| {
-            EventPayload::file_failed(id, format!("`{}` does not exist", path.display()))
-        };
-        match request {
-            FileRequest::OpenDialog(dialog) => {
-                let (files, directories) = match dialog.kind {
-                    OpenDialogKind::Folders => (false, true),
-                    _ => (true, false),
-                };
-                let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-                    files,
-                    directories,
-                    multiple: dialog.multiple,
-                    prompt: dialog.button_label.clone().map(Into::into),
-                });
-                cx.spawn(async move |_| {
-                    let payload = match paths.await {
-                        Ok(Ok(paths)) => EventPayload::file_answer(
-                            id,
-                            paths
-                                .unwrap_or_default()
-                                .into_iter()
-                                .filter(|p| p.is_dir() || file_dialog::passes(&dialog.filters, p))
-                                .collect(),
-                        ),
-                        Ok(Err(err)) => EventPayload::file_failed(id, err.to_string()),
-                        Err(_) => EventPayload::file_answer(id, Vec::new()),
-                    };
-                    answer(payload);
-                })
-                .detach();
-            }
-            FileRequest::SaveDialog(dialog) => {
-                let directory = dialog
-                    .directory
-                    .clone()
-                    .or_else(std::env::home_dir)
-                    .unwrap_or_default();
-                let path = cx.prompt_for_new_path(&directory, dialog.file_name.as_deref());
-                cx.spawn(async move |_| {
-                    let payload = match path.await {
-                        Ok(Ok(path)) => EventPayload::file_answer(id, path.into_iter().collect()),
-                        Ok(Err(err)) => EventPayload::file_failed(id, err.to_string()),
-                        Err(_) => EventPayload::file_answer(id, Vec::new()),
-                    };
-                    answer(payload);
-                })
-                .detach();
-            }
-            FileRequest::OpenPath(path) if path.exists() => {
-                cx.open_with_system(&path);
-                answer(EventPayload::file_answer(id, Vec::new()));
-            }
-            FileRequest::RevealPath(path) if path.exists() => {
-                cx.reveal_path(&path);
-                answer(EventPayload::file_answer(id, Vec::new()));
-            }
-            FileRequest::OpenPath(path) | FileRequest::RevealPath(path) => answer(missing(&path)),
-            FileRequest::MoveToTrash(path) if path.is_absolute() && path.exists() => {
-                cx.spawn(async move |_| {
-                    let reply = crate::bridge::service(
-                        serde_json::json!({"op":"file-move-to-trash","uri":path}),
-                    )
-                    .await;
-                    answer(match reply {
-                        Ok(data) => EventPayload::file_answer(
-                            id,
-                            data["uri"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(std::path::PathBuf::from)
-                                .into_iter()
-                                .collect(),
-                        ),
-                        Err(error) => EventPayload::file_failed(id, error),
+        if let Some(html) = html_owned {
+            cx.spawn(async move |cx| {
+                let ok = crate::bridge::service(json!({
+                    "op": "clipboard-write-html",
+                    "text": text_owned,
+                    "html": html,
+                }))
+                .await
+                .ok()
+                .and_then(|v| v["has"].as_bool())
+                .unwrap_or(false);
+                if !ok {
+                    cx.update(|cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text_owned));
                     });
-                })
-                .detach();
-            }
-            FileRequest::MoveToTrash(path) => answer(missing(&path)),
-            other => {
-                log::debug!("gpui: file request {other:?} is not supported");
-                answer(EventPayload::file_failed(id, "not supported"));
-            }
+                }
+            })
+            .detach();
+        } else {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text_owned));
         }
+    });
+    true
+}
+
+fn read_clipboard_text(key: u64, id: u32, has_only: bool) {
+    crate::rt::on_app(move |cx| {
+        if has_only {
+            cx.spawn(async move |cx| {
+                let payload =
+                    match crate::bridge::service(json!({ "op": "clipboard-has-text" })).await {
+                        Ok(reply) => {
+                            let denied = reply["denied"].as_bool().unwrap_or(false);
+                            let has = reply["has"].as_bool().unwrap_or(false);
+                            clipboard_answer(id, has, None, denied)
+                        }
+                        Err(_) => clipboard_answer(id, false, None, false),
+                    };
+                cx.update(move |cx| {
+                    if let Some(surface) = Surface::by_key(key) {
+                        surface.event(ROOT_ID, EventKind::Clipboard, payload);
+                    }
+                    crate::rt::flush(cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        let read = cx.read_from_clipboard_async();
+        cx.spawn(async move |cx| {
+            let payload = match read.await {
+                Ok(item) => {
+                    let text = item.and_then(|i| i.text());
+                    let has = text.is_some();
+                    clipboard_answer(id, has, text, false)
+                }
+                Err(gpui::ClipboardReadError::Denied(_)) => {
+                    match crate::bridge::service(json!({ "op": "clipboard-read" })).await {
+                        Ok(reply) => {
+                            if reply["denied"].as_bool() == Some(true) {
+                                clipboard_denied_answer(id)
+                            } else {
+                                let has = reply["has"].as_bool().unwrap_or(false);
+                                let text = has
+                                    .then(|| reply["text"].as_str().unwrap_or_default().to_owned());
+                                clipboard_answer(id, has, text, false)
+                            }
+                        }
+                        Err(_) => clipboard_denied_answer(id),
+                    }
+                }
+                Err(_) => clipboard_answer(id, false, None, false),
+            };
+            cx.update(move |cx| {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.event(ROOT_ID, EventKind::Clipboard, payload);
+                }
+                crate::rt::flush(cx);
+            });
+        })
+        .detach();
+    });
+}
+
+fn read_clipboard_files(key: u64, id: u32) {
+    crate::rt::on_app(move |cx| {
+        let read = cx.read_from_clipboard_async();
+        cx.spawn(async move |cx| {
+            let payload = match read.await {
+                Ok(item) => {
+                    let files: Vec<String> = item
+                        .into_iter()
+                        .flat_map(|item| item.into_entries())
+                        .filter_map(|entry| match entry {
+                            gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths),
+                            _ => None,
+                        })
+                        .flat_map(|paths| paths.paths().to_vec())
+                        .filter(|path| path.is_absolute())
+                        .map(|path| clipboard::file_url(&path.to_string_lossy()))
+                        .collect();
+                    clipboard::files_answer(id, &files)
+                }
+                Err(gpui::ClipboardReadError::Denied(_)) => {
+                    match crate::bridge::service(json!({ "op": "clipboard-files" })).await {
+                        Ok(reply) if reply["denied"].as_bool() == Some(true) => {
+                            clipboard_denied_answer(id)
+                        }
+                        Ok(reply) => {
+                            let files: Vec<String> = reply["files"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .lines()
+                                .filter(|l| !l.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                            clipboard::files_answer(id, &files)
+                        }
+                        Err(_) => clipboard_denied_answer(id),
+                    }
+                }
+                Err(_) => clipboard::files_answer(id, &[]),
+            };
+            cx.update(move |cx| {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.event(ROOT_ID, EventKind::Clipboard, payload);
+                }
+                crate::rt::flush(cx);
+            });
+        })
+        .detach();
     });
 }
 
@@ -748,41 +939,115 @@ fn set_clipboard_image(uri: &str) {
     crate::rt::on_app(move |cx| cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image)));
 }
 
-/// `Clipboard.readImage` / `hasImage`: answers read `id` from GPUI's
-/// clipboard. Formats other than PNG, JPEG, GIF, BMP and WebP (a TIFF) are
-/// converted to PNG on a worker thread, so every image source shows them.
 fn read_clipboard_image(key: u64, id: u32, has_only: bool) {
     crate::rt::on_app(move |cx| {
-        let image = cx
-            .read_from_clipboard()
-            .into_iter()
-            .flat_map(|item| item.into_entries())
-            .find_map(|entry| match entry {
-                gpui::ClipboardEntry::Image(image) => Some(image),
-                _ => None,
-            });
-        let answer = move |payload| {
-            if let Some(surface) = Surface::by_key(key) {
-                surface.event(ROOT_ID, EventKind::Clipboard, payload);
-            }
-        };
-        let image = match image {
-            Some(image) if !has_only => image,
-            other => return answer(clipboard::image_answer(id, other.is_some(), None)),
-        };
-        std::thread::spawn(move || {
-            let png = match clipboard::Image::sniff(&image.bytes) {
-                Some(_) => None,
-                None => to_png(&image.bytes),
+        if has_only {
+            cx.spawn(async move |cx| {
+                let payload = match crate::bridge::service(json!({ "op": "clipboard-has-image" }))
+                    .await
+                {
+                    Ok(reply) if reply["denied"].as_bool() == Some(true) => {
+                        clipboard_denied_answer(id)
+                    }
+                    Ok(reply) => {
+                        clipboard::image_answer(id, reply["has"].as_bool().unwrap_or(false), None)
+                    }
+                    Err(_) => clipboard::image_answer(id, false, None),
+                };
+                cx.update(move |cx| {
+                    if let Some(surface) = Surface::by_key(key) {
+                        surface.event(ROOT_ID, EventKind::Clipboard, payload);
+                    }
+                    crate::rt::flush(cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        let read = cx.read_from_clipboard_async();
+        cx.spawn(async move |cx| {
+            let answer = move |payload: EventPayload| {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.event(ROOT_ID, EventKind::Clipboard, payload);
+                }
             };
-            let bytes = png.as_deref().unwrap_or(&image.bytes);
-            let payload = clipboard::image_answer(id, true, clipboard::Image::sniff(bytes));
-            crate::rt::invoke(move || answer(payload));
-        });
+            match read.await {
+                Ok(item) => {
+                    let image = item
+                        .into_iter()
+                        .flat_map(|item| item.into_entries())
+                        .find_map(|entry| match entry {
+                            gpui::ClipboardEntry::Image(image) => Some(image),
+                            _ => None,
+                        });
+                    let Some(image) = image else {
+                        cx.update(move |cx| {
+                            answer(clipboard::image_answer(id, false, None));
+                            crate::rt::flush(cx);
+                        });
+                        return;
+                    };
+                    std::thread::spawn(move || {
+                        let png = match clipboard::Image::sniff(&image.bytes) {
+                            Some(_) => None,
+                            None => to_png(&image.bytes),
+                        };
+                        let bytes = png.as_deref().unwrap_or(&image.bytes);
+                        let payload =
+                            clipboard::image_answer(id, true, clipboard::Image::sniff(bytes));
+                        crate::rt::invoke(move || answer(payload));
+                    });
+                }
+                Err(gpui::ClipboardReadError::Denied(_)) => {
+                    let payload =
+                        match crate::bridge::service(json!({ "op": "clipboard-image" })).await {
+                            Ok(reply) if reply["denied"].as_bool() == Some(true) => {
+                                clipboard_denied_answer(id)
+                            }
+                            Ok(reply) => {
+                                let has = reply["has"].as_bool().unwrap_or(false);
+                                if let Some(too_large) = reply["tooLarge"].as_u64() {
+                                    EventPayload::Map(vec![
+                                        ("id", PayloadValue::Number(id as f64)),
+                                        ("has", PayloadValue::Bool(true)),
+                                        ("tooLarge", PayloadValue::Number(too_large as f64)),
+                                    ])
+                                } else if let Some(uri) = reply["uri"].as_str() {
+                                    let mut fields = vec![
+                                        ("id", PayloadValue::Number(id as f64)),
+                                        ("has", PayloadValue::Bool(true)),
+                                        ("uri", PayloadValue::Str(uri.to_owned())),
+                                    ];
+                                    if let Some(w) = reply["width"].as_f64() {
+                                        fields.push(("width", PayloadValue::Number(w)));
+                                    }
+                                    if let Some(h) = reply["height"].as_f64() {
+                                        fields.push(("height", PayloadValue::Number(h)));
+                                    }
+                                    EventPayload::Map(fields)
+                                } else {
+                                    clipboard::image_answer(id, has, None)
+                                }
+                            }
+                            Err(_) => clipboard_denied_answer(id),
+                        };
+                    cx.update(move |cx| {
+                        answer(payload);
+                        crate::rt::flush(cx);
+                    });
+                }
+                Err(_) => {
+                    cx.update(move |cx| {
+                        answer(clipboard::image_answer(id, false, None));
+                        crate::rt::flush(cx);
+                    });
+                }
+            }
+        })
+        .detach();
     });
 }
 
-/// `bytes` decoded and encoded again as PNG.
 fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let decoded = image::load_from_memory(bytes)
         .map_err(|e| log::warn!("clipboard image: {e}"))
@@ -795,40 +1060,603 @@ fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// The answer to dialog `id`: the button's index, -1 when dismissed.
-fn dialog_answer(id: u32, index: i32) -> EventPayload {
-    EventPayload::Map(vec![
-        ("id", PayloadValue::Number(id as f64)),
-        ("index", PayloadValue::Number(index as f64)),
-    ])
+// ---------------------------------------------------------------------------
+// Notifications, Haptics, Mobile Bars & System Commands
+
+/// Delivers a notification tap emitted by `NativeNotifications.ets`.
+pub(crate) fn notification_pressed(_target: u32, name: &str) {
+    let target_key = NOTIFICATION_LISTENER.with(Cell::get);
+    let surface = target_key
+        .and_then(Surface::by_key)
+        .or_else(|| Surface::all_live().into_iter().last());
+    if let Some(surface) = surface {
+        surface.event(
+            ROOT_ID,
+            EventKind::Notification,
+            EventPayload::Map(vec![(
+                NotificationEvent::PRESSED,
+                PayloadValue::Str(name.to_owned()),
+            )]),
+        );
+        surface.invalidate();
+    }
+}
+
+fn handle_notification(surface: &Rc<Surface>, cmd: &NotificationCommand) {
+    let key = surface.key();
+    match cmd {
+        NotificationCommand::Permission { id, ask } => {
+            let (id, ask) = (*id, *ask);
+            crate::rt::on_app(move |cx| {
+                cx.spawn(async move |cx| {
+                    let permission = crate::bridge::service(json!({
+                        "op": "notification-permission",
+                        "ask": ask,
+                    }))
+                    .await
+                    .ok()
+                    .and_then(|v| v["permission"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unavailable".to_owned());
+                    cx.update(move |cx| {
+                        if let Some(surface) = Surface::by_key(key) {
+                            surface.event(
+                                ROOT_ID,
+                                EventKind::Notification,
+                                EventPayload::Map(vec![
+                                    (NotificationEvent::ID, PayloadValue::Number(id as f64)),
+                                    (NotificationEvent::PERMISSION, PayloadValue::Str(permission)),
+                                ]),
+                            );
+                        }
+                        crate::rt::flush(cx);
+                    });
+                })
+                .detach();
+            });
+        }
+        NotificationCommand::Show { id, notification } => {
+            let id = *id;
+            let name = notification.id.clone();
+            let title = notification.title.clone();
+            let body = notification.body.clone();
+            let silent = notification.silent;
+            crate::rt::on_app(move |cx| {
+                cx.spawn(async move |cx| {
+                    let shown = crate::bridge::service(json!({
+                        "op": "notification-show",
+                        "name": name,
+                        "title": title,
+                        "body": body,
+                        "silent": silent,
+                    }))
+                    .await
+                    .ok()
+                    .and_then(|v| v["shown"].as_bool())
+                    .unwrap_or(false);
+                    cx.update(move |cx| {
+                        if let Some(surface) = Surface::by_key(key) {
+                            surface.event(
+                                ROOT_ID,
+                                EventKind::Notification,
+                                EventPayload::Map(vec![
+                                    (NotificationEvent::ID, PayloadValue::Number(id as f64)),
+                                    (NotificationEvent::SHOWN, PayloadValue::Bool(shown)),
+                                ]),
+                            );
+                        }
+                        crate::rt::flush(cx);
+                    });
+                })
+                .detach();
+            });
+        }
+        NotificationCommand::Close(name) => {
+            let name = name.clone();
+            crate::rt::on_app(move |cx| {
+                cx.spawn(async move |_| {
+                    let _ = crate::bridge::service(json!({
+                        "op": "notification-close",
+                        "name": name,
+                    }))
+                    .await;
+                })
+                .detach();
+            });
+        }
+        NotificationCommand::CloseAll => {
+            crate::rt::on_app(move |cx| {
+                cx.spawn(async move |_| {
+                    let _ = crate::bridge::service(json!({ "op": "notification-close-all" })).await;
+                })
+                .detach();
+            });
+        }
+        NotificationCommand::SetBadge(count) => {
+            let count = *count;
+            crate::rt::on_app(move |cx| {
+                cx.spawn(async move |_| {
+                    let _ = crate::bridge::service(json!({
+                        "op": "notification-badge",
+                        "count": count,
+                    }))
+                    .await;
+                })
+                .detach();
+            });
+        }
+        NotificationCommand::Listen => {
+            NOTIFICATION_LISTENER.with(|slot| slot.set(Some(key)));
+            crate::rt::on_app(move |cx| {
+                cx.spawn(async move |_| {
+                    let _ = crate::bridge::service(json!({ "op": "notification-listen" })).await;
+                })
+                .detach();
+            });
+        }
+        _ => {}
+    }
+}
+
+fn trigger_haptic(haptic: nsh_core::Haptic) {
+    let (duration, usage) = match haptic {
+        nsh_core::Haptic::Selection => (10, ohos_vibrator_binding::VibratorUsage::Touch),
+        nsh_core::Haptic::Impact(nsh_core::HapticImpact::Soft) => {
+            (12, ohos_vibrator_binding::VibratorUsage::Touch)
+        }
+        nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light) => {
+            (15, ohos_vibrator_binding::VibratorUsage::Touch)
+        }
+        nsh_core::Haptic::Impact(nsh_core::HapticImpact::Rigid) => {
+            (20, ohos_vibrator_binding::VibratorUsage::PhysicalFeedback)
+        }
+        nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium) => {
+            (25, ohos_vibrator_binding::VibratorUsage::PhysicalFeedback)
+        }
+        nsh_core::Haptic::Impact(nsh_core::HapticImpact::Heavy) => {
+            (40, ohos_vibrator_binding::VibratorUsage::PhysicalFeedback)
+        }
+        nsh_core::Haptic::Notification(nsh_core::HapticNotification::Success) => {
+            (30, ohos_vibrator_binding::VibratorUsage::Notification)
+        }
+        nsh_core::Haptic::Notification(nsh_core::HapticNotification::Warning) => {
+            (45, ohos_vibrator_binding::VibratorUsage::Notification)
+        }
+        nsh_core::Haptic::Notification(nsh_core::HapticNotification::Error) => {
+            (60, ohos_vibrator_binding::VibratorUsage::Notification)
+        }
+        _ => return,
+    };
+    let _ = ohos_vibrator_binding::start(
+        duration,
+        ohos_vibrator_binding::Attribute {
+            vibrator_id: 0,
+            usage,
+        },
+    );
+}
+
+fn apply_status_bar(surface: &Surface, cfg: nsh_core::StatusBarConfig) {
+    if surface.environment.get().desktop() {
+        return;
+    }
+    let light_content = match cfg.style {
+        nsh_core::StatusBarStyle::Light => true,
+        nsh_core::StatusBarStyle::Dark => false,
+        _ => dark(surface),
+    };
+    crate::bridge::send(json!({
+        "kind": "status-bar",
+        "target": 0,
+        "window": 0,
+        "statusBar": {
+            "enabled": !cfg.hidden,
+            "lightContent": light_content,
+            "animated": cfg.animated,
+        }
+    }));
 }
 
 // ---------------------------------------------------------------------------
-// Overlays
+// Commands
 
-/// A dialog over a surface.
+/// A command not addressed to a kind of view.
+pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+    match command {
+        Command::Dialog(dialog) => show_dialog(surface, dialog),
+        Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
+        Command::SetClipboard(text) => {
+            set_clipboard_text(text);
+        }
+        Command::SetClipboardItem(item) => {
+            set_clipboard_item(&item.text, item.html.as_deref());
+        }
+        Command::ReadClipboard { id, has_only } => {
+            read_clipboard_text(surface.key(), *id, *has_only);
+        }
+        Command::SetClipboardImage(uri) => set_clipboard_image(uri),
+        Command::ReadClipboardImage { id, has_only } => {
+            read_clipboard_image(surface.key(), *id, *has_only);
+        }
+        Command::ReadClipboardFiles { id } => {
+            read_clipboard_files(surface.key(), *id);
+        }
+        Command::OpenUrl { id, url } => {
+            let (key, id, url) = (surface.key(), *id, url.clone());
+            crate::rt::on_app(move |cx| {
+                cx.spawn(async move |cx| {
+                    let opened = crate::bridge::service(json!({
+                        "op": "open-url",
+                        "uri": url,
+                    }))
+                    .await
+                    .ok()
+                    .and_then(|v| v["opened"].as_bool())
+                    .unwrap_or(false);
+                    cx.update(move |cx| {
+                        if let Some(surface) = Surface::by_key(key) {
+                            surface.event(
+                                ROOT_ID,
+                                EventKind::OpenUrl,
+                                EventPayload::Map(vec![
+                                    ("id", PayloadValue::Number(id as f64)),
+                                    ("opened", PayloadValue::Bool(opened)),
+                                ]),
+                            );
+                        }
+                        crate::rt::flush(cx);
+                    });
+                })
+                .detach();
+            });
+        }
+        Command::OpenAppSettings { id } => {
+            let (key, id) = (surface.key(), *id);
+            crate::rt::on_app(move |cx| {
+                cx.spawn(async move |cx| {
+                    let opened = crate::bridge::service(json!({
+                        "op": "open-app-settings",
+                    }))
+                    .await
+                    .ok()
+                    .and_then(|v| v["opened"].as_bool())
+                    .unwrap_or(false);
+                    cx.update(move |cx| {
+                        if let Some(surface) = Surface::by_key(key) {
+                            surface.event(
+                                ROOT_ID,
+                                EventKind::OpenAppSettings,
+                                EventPayload::Map(vec![
+                                    ("id", PayloadValue::Number(id as f64)),
+                                    ("opened", PayloadValue::Bool(opened)),
+                                ]),
+                            );
+                        }
+                        crate::rt::flush(cx);
+                    });
+                })
+                .detach();
+            });
+        }
+        Command::PickImages { id, request } => pick_images(surface, *id, *request),
+        Command::PickFiles { id, request } => pick_files(surface, *id, request.clone()),
+        Command::FileRequest { id, request } => file_request(surface, *id, request),
+        Command::Audio(cmd) => surface.audio.command(surface, cmd.clone()),
+        Command::Notification(cmd) => handle_notification(surface, cmd),
+        Command::Haptic(h) => trigger_haptic(*h),
+        Command::StatusBar(cfg) => {
+            surface.status_bar.set(Some(*cfg));
+            apply_status_bar(surface, *cfg);
+        }
+        Command::SetStatusBar(setting) => {
+            let mut cfg = surface.status_bar.get().unwrap_or_default();
+            if let Some(style) = setting.style {
+                cfg.style = style;
+            }
+            if let Some(hidden) = setting.hidden {
+                cfg.hidden = hidden;
+            }
+            if let Some(animated) = setting.animated {
+                cfg.animated = animated;
+            }
+            surface.status_bar.set(Some(cfg));
+            apply_status_bar(surface, cfg);
+        }
+        Command::Orientations(bits) => {
+            if !surface.environment.get().desktop() {
+                surface.orientations_set.set(*bits != 0);
+                crate::bridge::send(json!({
+                    "kind": "orientations",
+                    "target": 0,
+                    "window": 0,
+                    "orientations": bits,
+                }));
+            }
+        }
+        Command::TextLocale(locale) => {
+            *surface.text_locale.borrow_mut() = Some(*locale);
+        }
+        Command::PerfMonitorMode(mode) => {
+            surface.perf_mode.set(*mode);
+        }
+        Command::Tokens(tokens) => {
+            *surface.theme_tokens.borrow_mut() = Some(tokens.clone());
+            surface.invalidate();
+        }
+        Command::RenderCanvas {
+            id,
+            drawing,
+            width,
+            height,
+            scale,
+            format,
+        } => crate::canvas::render_offscreen(
+            surface,
+            *id,
+            drawing.clone(),
+            (*width, *height),
+            *scale,
+            *format,
+        ),
+        Command::ExitApp => {
+            let window = with_watched(surface.key(), |w| w.window).flatten();
+            if let Some(window) = window {
+                crate::rt::on_app(move |cx| {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+        }
+        Command::Announce(text) => crate::access::announce(surface, text),
+        Command::PerfMonitor(on) => surface.set_stats(*on),
+        Command::LayoutAnimation(_)
+        | Command::CancelPress
+        | Command::SetAppUrl(_)
+        | Command::PushAppUrl(_)
+        | Command::MediaSession(_) => {}
+        other => nsh_core::platform::warn_unsupported("gpui", other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Pickers & FileRequests
+
+fn pick_images(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::PickRequest) {
+    let mut control = None;
+    surface.control(|c| control = Some(c.clone()));
+    let Some(control) = control else { return };
+    crate::rt::on_app(move |cx| {
+        cx.spawn(async move |_| {
+            let cmd = json!({
+                "kind": "pick-images",
+                "window": 0,
+                "limit": request.limit,
+                "maxDimension": request.max_dimension.map(|d| d.0),
+                "quality": request.quality.map(|q| q.0),
+                "compatible": request.format == nsh_core::picker::PickFormat::Compatible,
+            });
+            let handles = crate::bridge::pick(cmd).await.unwrap_or_default();
+            std::thread::spawn(move || {
+                let files = picker_core::read_picked_images(handles, &request);
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::Pick,
+                    EventPayload::Picked { id, files },
+                );
+            });
+        })
+        .detach();
+    });
+}
+
+fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePickRequest) {
+    let mut control = None;
+    surface.control(|c| control = Some(c.clone()));
+    let Some(control) = control else { return };
+    let filters = picker_core::format_ohos_open_filters(&request.filters);
+    crate::rt::on_app(move |cx| {
+        cx.spawn(async move |_| {
+            let cmd = json!({
+                "kind": "pick-files",
+                "window": 0,
+                "limit": request.limit,
+                "filters": filters,
+            });
+            let handles = crate::bridge::pick(cmd).await.unwrap_or_default();
+            std::thread::spawn(move || {
+                let files = picker_core::read_picked_files(handles, &request);
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::Pick,
+                    EventPayload::Picked { id, files },
+                );
+            });
+        })
+        .detach();
+    });
+}
+
+fn file_request(surface: &Rc<Surface>, id: u32, request: &nsh_core::file_dialog::FileRequest) {
+    use nsh_core::file_dialog::{FileRequest, OpenDialogKind};
+    let mut control = None;
+    surface.control(|c| control = Some(c.clone()));
+    let Some(control) = control else { return };
+    let request = request.clone();
+    crate::rt::on_app(move |cx| {
+        let answer =
+            move |payload| control.dispatch_event(ROOT_ID, EventKind::FileRequest, payload);
+        match request {
+            FileRequest::OpenDialog(dialog) => {
+                let mode = match dialog.kind {
+                    OpenDialogKind::Folders => "folders",
+                    _ => "files",
+                };
+                let count = if dialog.multiple { 500 } else { 1 };
+                let filters = picker_core::format_ohos_open_filters(&dialog.filters);
+                let default_uri = dialog
+                    .directory
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                cx.spawn(async move |_| {
+                    let reply = crate::bridge::service(json!({
+                        "op": "file-open-dialog",
+                        "count": count,
+                        "name": mode,
+                        "paths": filters,
+                        "uri": default_uri,
+                    }))
+                    .await;
+                    answer(match reply {
+                        Ok(data) => EventPayload::file_answer(
+                            id,
+                            picker_core::parse_file_request_paths(data["files"].as_str()),
+                        ),
+                        Err(error) => EventPayload::file_failed(id, error),
+                    });
+                })
+                .detach();
+            }
+            FileRequest::SaveDialog(dialog) => {
+                let choices = picker_core::format_ohos_save_choices(&dialog.filters);
+                let default_uri = dialog
+                    .directory
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                cx.spawn(async move |_| {
+                    let reply = crate::bridge::service(json!({
+                        "op": "file-save-dialog",
+                        "name": dialog.file_name,
+                        "paths": choices,
+                        "uri": default_uri,
+                    }))
+                    .await;
+                    answer(match reply {
+                        Ok(data) => EventPayload::file_answer(
+                            id,
+                            picker_core::parse_file_request_paths(data["files"].as_str()),
+                        ),
+                        Err(error) => EventPayload::file_failed(id, error),
+                    });
+                })
+                .detach();
+            }
+            FileRequest::OpenPath(path) => {
+                if let Err(err) = picker_core::validate_existing_file_request_path(&path) {
+                    answer(EventPayload::file_failed(id, err));
+                    return;
+                }
+                cx.spawn(async move |_| {
+                    let reply = crate::bridge::service(json!({
+                        "op": "file-open-path",
+                        "uri": path.to_string_lossy(),
+                    }))
+                    .await;
+                    answer(match reply {
+                        Ok(_) => EventPayload::file_answer(id, Vec::new()),
+                        Err(error) => EventPayload::file_failed(id, error),
+                    });
+                })
+                .detach();
+            }
+            FileRequest::RevealPath(path) => {
+                if let Err(err) = picker_core::validate_existing_file_request_path(&path) {
+                    answer(EventPayload::file_failed(id, err));
+                    return;
+                }
+                cx.spawn(async move |_| {
+                    let reply = crate::bridge::service(json!({
+                        "op": "file-reveal-path",
+                        "uri": path.to_string_lossy(),
+                    }))
+                    .await;
+                    answer(match reply {
+                        Ok(_) => EventPayload::file_answer(id, Vec::new()),
+                        Err(error) => EventPayload::file_failed(id, error),
+                    });
+                })
+                .detach();
+            }
+            FileRequest::MoveToTrash(path) => {
+                if let Err(err) = picker_core::validate_existing_file_request_path(&path) {
+                    answer(EventPayload::file_failed(id, err));
+                    return;
+                }
+                cx.spawn(async move |_| {
+                    let reply = crate::bridge::service(json!({
+                        "op": "file-move-to-trash",
+                        "uri": path.to_string_lossy(),
+                    }))
+                    .await;
+                    answer(match reply {
+                        Ok(data) => {
+                            let mut paths =
+                                picker_core::parse_file_request_paths(data["files"].as_str());
+                            if paths.is_empty()
+                                && let Some(uri) = data["uri"].as_str().filter(|s| !s.is_empty())
+                            {
+                                paths.push(std::path::PathBuf::from(uri));
+                            }
+                            EventPayload::file_answer(id, paths)
+                        }
+                        Err(error) => EventPayload::file_failed(id, error),
+                    });
+                })
+                .detach();
+            }
+            other => {
+                log::debug!("gpui: file request {other:?} is not supported");
+                answer(EventPayload::file_failed(id, "not supported"));
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Dialog answers & Overlays
+
+fn dialog_answer(id: u32, index: i32, value: Option<String>) -> EventPayload {
+    let mut fields = vec![
+        ("id", PayloadValue::Number(id as f64)),
+        ("index", PayloadValue::Number(index as f64)),
+    ];
+    if let Some(value) = value {
+        fields.push(("value", PayloadValue::Str(value)));
+    }
+    EventPayload::Map(fields)
+}
+
+/// A dialog or edit menu over a surface (hosted on `host_root`: either main
+/// `ROOT_ID` or an active child `<Window>`'s root node).
 struct Overlay {
-    /// The surface's key.
     key: u64,
     serial: u64,
+    host_root: Cell<NodeId>,
     kind: OverlayKind,
 }
 
 #[derive(Clone)]
 enum OverlayKind {
     Dialog(Rc<DialogItem>),
+    EditMenu(Rc<EditMenuItem>),
 }
 
 impl OverlayKind {
     fn item(&self) -> Rc<dyn Hosted> {
         match self {
             OverlayKind::Dialog(d) => d.clone(),
+            OverlayKind::EditMenu(m) => m.clone(),
         }
     }
 
     fn opacity(&self) -> &Cell<f32> {
         match self {
             OverlayKind::Dialog(d) => &d.opacity,
+            OverlayKind::EditMenu(m) => &m.opacity,
+        }
+    }
+
+    fn closing(&self) -> bool {
+        match self {
+            OverlayKind::Dialog(d) => d.closing.get(),
+            OverlayKind::EditMenu(m) => m.closing.get(),
         }
     }
 }
@@ -837,7 +1665,6 @@ fn next_serial() -> u64 {
     NEXT_SERIAL.with(|n| n.replace(n.get() + 1))
 }
 
-/// The overlay `serial` (a clone of its kind).
 fn find(serial: u64) -> Option<OverlayKind> {
     OVERLAYS.with(|o| {
         o.borrow()
@@ -847,53 +1674,143 @@ fn find(serial: u64) -> Option<OverlayKind> {
     })
 }
 
-/// The overlays of `surface`.
-fn overlays_of(surface: &Surface) -> Vec<OverlayKind> {
+fn host_view(surface: &Surface, host_root: NodeId) -> NshView {
+    if host_root == ROOT_ID {
+        surface.root.clone()
+    } else {
+        surface
+            .view(host_root)
+            .unwrap_or_else(|| surface.root.clone())
+    }
+}
+
+fn host_size(surface: &Surface, host_root: NodeId) -> (f32, f32) {
+    let view = host_view(surface, host_root);
+    let s = view.state();
+    (s.frame.size.width.0, s.frame.size.height.0)
+}
+
+fn overlays_of(surface: &Surface) -> Vec<(NodeId, OverlayKind)> {
     OVERLAYS.with(|o| {
         o.borrow()
             .iter()
             .filter(|o| o.key == surface.key())
-            .map(|o| o.kind.clone())
+            .map(|o| (o.host_root.get(), o.kind.clone()))
             .collect()
     })
 }
 
-/// The batch is applied: overlays stay over items hosted on the root
-/// since (they are drawn in the order hosted).
-pub(crate) fn end_batch(surface: &Surface) {
-    let ours: Vec<Rc<dyn Hosted>> = overlays_of(surface).iter().map(|k| k.item()).collect();
+fn raise_overlays_on(host: &NshView, ours: &[Rc<dyn Hosted>]) {
     if ours.is_empty() {
         return;
     }
     let is_ours = |item: &Rc<dyn Hosted>| ours.iter().any(|o| Rc::ptr_eq(o, item));
-    let mut state = surface.root.state_mut();
+    let mut state = host.state_mut();
     let natives = &mut state.natives;
     let last_other = natives.iter().rposition(|n| !is_ours(&n.item));
     let first_ours = natives.iter().position(|n| is_ours(&n.item));
     if let (Some(last), Some(first)) = (last_other, first_ours)
         && last > first
     {
-        // Stable: overlays keep their own order, after everything else.
         let (mut others, mut overlays): (Vec<_>, Vec<_>) =
             natives.drain(..).partition(|n| !is_ours(&n.item));
         others.append(&mut overlays);
         *natives = others;
         drop(state);
-        surface.root.changed();
+        host.changed();
     }
 }
 
-/// The surface is `width` × `height`: overlays follow.
+/// Keeps overlays above any newly hosted items on main and child windows.
+pub(crate) fn end_batch(surface: &Surface) {
+    let all = overlays_of(surface);
+    if all.is_empty() {
+        return;
+    }
+    let mut roots: Vec<NodeId> = Vec::new();
+    for (root_id, _) in &all {
+        if !roots.contains(root_id) {
+            roots.push(*root_id);
+        }
+    }
+    for root_id in roots {
+        let ours: Vec<Rc<dyn Hosted>> = all
+            .iter()
+            .filter(|(r, _)| *r == root_id)
+            .map(|(_, k)| k.item())
+            .collect();
+        raise_overlays_on(&host_view(surface, root_id), &ours);
+    }
+}
+
+/// The main surface is `width` × `height`: overlays on `ROOT_ID` follow.
 pub(crate) fn surface_resized(surface: &Surface, width: f32, height: f32) {
-    for kind in overlays_of(surface) {
-        surface
-            .root
-            .set_native(&kind.item(), rect(0.0, 0.0, width, height));
+    window_resized(surface, ROOT_ID, width, height);
+}
+
+/// A window (`ROOT_ID` or child `<Window>` root) resized: its overlays follow.
+pub(crate) fn window_resized(surface: &Surface, root_id: NodeId, width: f32, height: f32) {
+    let host = host_view(surface, root_id);
+    for (r, kind) in overlays_of(surface) {
+        if r == root_id {
+            host.set_native(&kind.item(), rect(0.0, 0.0, width, height));
+        }
     }
 }
 
-/// The app stopped: its dialogs go too.
+/// A child `<Window>` closed: dismiss any floating edit menu on it and migrate
+/// any open dialog back to `surface.root` so the user is never stranded.
+pub(crate) fn window_closed(surface: &Surface, root_id: NodeId) {
+    if root_id == ROOT_ID {
+        return;
+    }
+    let (width, height) = surface.size();
+    let old_host = surface.view(root_id);
+    let mut migrated = false;
+    let mut drop_menus = Vec::new();
+    OVERLAYS.with(|o| {
+        for overlay in o.borrow().iter() {
+            if overlay.key == surface.key() && overlay.host_root.get() == root_id {
+                match &overlay.kind {
+                    OverlayKind::EditMenu(_) => drop_menus.push(overlay.serial),
+                    OverlayKind::Dialog(d) => {
+                        if let Some(old) = &old_host {
+                            old.remove_native(&overlay.kind.item());
+                        }
+                        overlay.host_root.set(ROOT_ID);
+                        d.host_root.set(ROOT_ID);
+                        *d.layout.borrow_mut() = None;
+                        surface
+                            .root
+                            .set_native(&overlay.kind.item(), rect(0.0, 0.0, width, height));
+                        migrated = true;
+                    }
+                }
+            }
+        }
+    });
+    for serial in drop_menus {
+        drop_overlay(surface, serial);
+    }
+    if migrated {
+        surface.root.changed();
+        surface.invalidate();
+    }
+}
+
+/// Whether `root_id` currently hosts a non-closing modal dialog overlay
+/// (used to hide ArkUI native `Slot` overlays that would otherwise cover it).
+pub(crate) fn has_dialog_on(surface: &Surface, root_id: NodeId) -> bool {
+    topmost_dialog_on(surface, root_id).is_some()
+}
+
+/// The app stopped: its dialogs and notification listener go too.
 pub(crate) fn clear(surface: &Surface) {
+    NOTIFICATION_LISTENER.with(|slot| {
+        if slot.get() == Some(surface.key()) {
+            slot.set(None);
+        }
+    });
     let removed: Vec<Overlay> = OVERLAYS.with(|o| {
         let mut o = o.borrow_mut();
         let (removed, kept) = std::mem::take(&mut *o)
@@ -903,22 +1820,19 @@ pub(crate) fn clear(surface: &Surface) {
         removed
     });
     for overlay in removed {
-        surface.root.remove_native(&overlay.kind.item());
+        host_view(surface, overlay.host_root.get()).remove_native(&overlay.kind.item());
     }
 }
 
-/// Hosts a new overlay over all of `surface` and fades it in. Overlays
-/// cover the whole surface and place their cards themselves, as they are
-/// laid out while drawn (where GPUI's text system measures them).
-fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
-    let (width, height) = surface.size();
-    surface
-        .root
-        .set_native(&kind.item(), rect(0.0, 0.0, width, height));
+fn add_overlay(surface: &Rc<Surface>, serial: u64, host_root: NodeId, kind: OverlayKind) {
+    let host = host_view(surface, host_root);
+    let (width, height) = host_size(surface, host_root);
+    host.set_native(&kind.item(), rect(0.0, 0.0, width, height));
     OVERLAYS.with(|o| {
         o.borrow_mut().push(Overlay {
             key: surface.key(),
             serial,
+            host_root: Cell::new(host_root),
             kind: kind.clone(),
         })
     });
@@ -928,11 +1842,10 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
         kind.opacity().set(0.0);
         fade(surface, serial, 1.0, FADE_IN, false);
     }
+    host.changed();
+    surface.invalidate();
 }
 
-/// Takes back the dialog [`show_dialog`] showed as `id`
-/// (`Command::CloseDialog`): it fades out as an answered one does, and
-/// reports nothing (the core answered it).
 fn close_dialog(surface: &Rc<Surface>, id: u32) {
     let serial = OVERLAYS.with(|o| {
         o.borrow().iter().find_map(|o| match &o.kind {
@@ -947,13 +1860,14 @@ fn close_dialog(surface: &Rc<Surface>, id: u32) {
     }
 }
 
-/// Fades overlay `serial` out, then removes it. No-op when it is gone.
 fn remove_overlay(surface: &Rc<Surface>, serial: u64) {
     let Some(kind) = find(serial) else {
         return;
     };
-    let OverlayKind::Dialog(d) = &kind;
-    d.closing.set(true);
+    match &kind {
+        OverlayKind::Dialog(d) => d.closing.set(true),
+        OverlayKind::EditMenu(m) => m.closing.set(true),
+    }
     if surface.environment.get().reduce_motion {
         drop_overlay(surface, serial);
     } else {
@@ -961,7 +1875,6 @@ fn remove_overlay(surface: &Rc<Surface>, serial: u64) {
     }
 }
 
-/// Stops hosting overlay `serial` at once.
 fn drop_overlay(surface: &Surface, serial: u64) {
     let removed = OVERLAYS.with(|o| {
         let mut o = o.borrow_mut();
@@ -969,12 +1882,11 @@ fn drop_overlay(surface: &Surface, serial: u64) {
         Some(o.remove(i))
     });
     if let Some(overlay) = removed {
-        surface.root.remove_native(&overlay.kind.item());
+        host_view(surface, overlay.host_root.get()).remove_native(&overlay.kind.item());
+        surface.invalidate();
     }
 }
 
-/// Animates overlay `serial`'s opacity to `to` over `secs` (eased out) on
-/// the surface's frames; removes it at the end when `remove`.
 fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
     let Some(kind) = find(serial) else {
         return;
@@ -982,21 +1894,23 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
     let from = kind.opacity().get();
     let mut start = None;
     surface.on_frame(move |surface, now| {
-        let Some(kind) = find(serial) else {
+        let Some((host_root, kind)) = OVERLAYS.with(|o| {
+            o.borrow()
+                .iter()
+                .find(|o| o.serial == serial)
+                .map(|o| (o.host_root.get(), o.kind.clone()))
+        }) else {
             return Next::Done;
         };
-        // A newer fade took over (a dialog answered while fading in).
-        if !remove && matches!(&kind, OverlayKind::Dialog(d) if d.closing.get()) {
+        if !remove && kind.closing() {
             return Next::Done;
         }
         let t0 = *start.get_or_insert(now);
         let t = ((now - t0) / secs).clamp(0.0, 1.0) as f32;
         let eased = 1.0 - (1.0 - t) * (1.0 - t);
         kind.opacity().set(from + (to - from) * eased);
-        surface.root.changed();
+        host_view(surface, host_root).changed();
         if t < 1.0 {
-            // Fading in only draws; fading out ends with the overlay gone
-            // (a millisecond past it, whatever the rounding).
             return if remove {
                 Next::At(t0 + secs + 0.001)
             } else {
@@ -1013,14 +1927,11 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
 // ---------------------------------------------------------------------------
 // Drawing helpers
 
-/// One piece of text in the UI font, shaped by GPUI's text system when
-/// measured or drawn (its line cache keeps the shaping between frames).
 struct Label {
     text: SharedString,
     size: f32,
     weight: f32,
     align: TextAlign,
-    /// Wraps at the width it is given (else one line).
     wrap: bool,
 }
 
@@ -1039,7 +1950,6 @@ impl Label {
         (self.size * 1.33).round()
     }
 
-    /// Its lines in `color`, wrapped at `width` (when it wraps).
     fn shape(&self, window: &Window, width: f32, color: Hsla) -> Vec<gpui::WrappedLine> {
         let mut font = gpui::font(SharedString::from(crate::text::ui_family().to_string()));
         font.weight = FontWeight(self.weight);
@@ -1059,8 +1969,6 @@ impl Label {
             .unwrap_or_default()
     }
 
-    /// Its size when at most `max_width` wide (unbounded with
-    /// `f32::INFINITY`): the width of its widest line and its height.
     fn measure(&self, window: &Window, max_width: f32) -> (f32, f32) {
         let lh = px(self.line_height());
         let (w, h) = self
@@ -1073,8 +1981,6 @@ impl Label {
         (w.ceil(), h.ceil())
     }
 
-    /// Draws it in the box `r` (current coordinates; alignment applies in
-    /// its width), centered vertically when it is one unwrapped line.
     fn draw(&self, cx: &mut DrawCx<'_>, r: nsh_core::Bounds<Points>, color: Color) {
         if cx.culled() {
             return;
@@ -1125,7 +2031,6 @@ fn stroke_rounded(
     cx.paint_quad(quad);
 }
 
-/// A soft shadow under a card (GPUI's blurred drop shadow).
 fn draw_shadow(cx: &mut DrawCx<'_>, r: nsh_core::Bounds<Points>, radius: f32, dy: f32, alpha: f32) {
     if cx.culled() {
         return;
@@ -1147,7 +2052,6 @@ fn with_alpha(c: Color, alpha: f32) -> Color {
     Color((c.0 & 0xffff_ff00) | (alpha.clamp(0.0, 1.0) * 255.0).round() as u32)
 }
 
-/// `c` mixed with `other` by `t` (0 is `c`).
 fn mix(c: Color, other: Color, t: f32) -> Color {
     let ch = |v: u32, s: u32| ((v >> s) & 0xff) as f32;
     let part = |s: u32| {
@@ -1157,8 +2061,6 @@ fn mix(c: Color, other: Color, t: f32) -> Color {
     Color(part(24) | part(16) | part(8) | part(0))
 }
 
-/// The colors of dialogs in the light or dark theme (the Windows
-/// backend's, with its default accent: GPUI exposes no system accent).
 struct Palette {
     scrim: Color,
     card: Color,
@@ -1220,17 +2122,58 @@ impl Palette {
             }
         }
     }
+
+    fn for_surface(key: u64, dark: bool) -> Palette {
+        let mut p = Palette::new(dark);
+        let tokens = Surface::by_key(key).and_then(|s| s.theme_tokens.borrow().clone());
+        if let Some(t) = dialog_policy::resolve_dialog_theme(tokens.as_deref(), dark) {
+            if let Some(c) = t.surface {
+                p.card = c;
+            }
+            if let Some(c) = t.footer {
+                p.footer = c;
+            }
+            if let Some(c) = t.border {
+                p.stroke = c;
+                p.button_stroke = c;
+                p.separator = c;
+            }
+            if let Some(c) = t.title {
+                p.text = c;
+                p.focus = c;
+            }
+            if let Some(c) = t.message {
+                p.secondary = c;
+            }
+            if let Some(c) = t.button {
+                p.accent = c;
+            }
+            if let Some(c) = t.button_foreground {
+                p.accent_text = c;
+            }
+            if let Some(c) = t.destructive {
+                p.critical = c;
+            }
+            if let Some(c) = t.hover {
+                p.row_hover = c;
+            }
+        }
+        p
+    }
 }
 
+// ---------------------------------------------------------------------------
 // Dialog layout
 
-/// Sizes of dialogs (points), after Windows 11's content dialog.
 mod metrics {
     pub(super) const GUTTER: f32 = 16.0;
     pub(super) const PAD: f32 = 24.0;
     pub(super) const MIN_WIDTH: f32 = 320.0;
     pub(super) const MAX_WIDTH: f32 = 548.0;
     pub(super) const TITLE_GAP: f32 = 12.0;
+    pub(super) const INPUT_GAP: f32 = 14.0;
+    pub(super) const INPUT_HEIGHT: f32 = 34.0;
+    pub(super) const INPUT_PAD_X: f32 = 10.0;
     pub(super) const BUTTON_HEIGHT: f32 = 32.0;
     pub(super) const BUTTON_PAD: f32 = 12.0;
     pub(super) const BUTTON_GAP: f32 = 8.0;
@@ -1242,7 +2185,6 @@ mod metrics {
     pub(super) const SHEET_TEXT_PAD: f32 = 12.0;
 }
 
-/// A part of a dialog that has text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Title,
@@ -1250,30 +2192,24 @@ enum Part {
     Button(usize),
 }
 
-/// Where a dialog's parts go (surface coordinates).
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Geometry {
-    /// The cards (an alert's one; a sheet's options and its cancel card).
     cards: Vec<nsh_core::Bounds<Points>>,
-    /// An alert's footer (the buttons' band at the bottom of the card).
     footer: Option<nsh_core::Bounds<Points>>,
-    /// A sheet's line between its text and its options.
     separator: Option<nsh_core::Bounds<Points>>,
     title: Option<nsh_core::Bounds<Points>>,
     message: Option<nsh_core::Bounds<Points>>,
-    /// The buttons, by index.
+    input: Option<nsh_core::Bounds<Points>>,
     buttons: Vec<nsh_core::Bounds<Points>>,
-    /// An alert's buttons are in one row (else a column).
     row: bool,
 }
 
-/// Lays out an alert in a surface of `view` size. `measure(part, width)`
-/// gives the size of a part's text at most `width` wide (unbounded with
-/// `f32::INFINITY`); `title` / `message` say which parts exist.
 fn layout_alert(
     view: (f32, f32),
     title: bool,
     message: bool,
+    has_input: bool,
+    keyboard_height: f32,
     buttons: usize,
     measure: &dyn Fn(Part, f32) -> (f32, f32),
 ) -> Geometry {
@@ -1295,8 +2231,6 @@ fn layout_alert(
         + 2.0 * PAD;
     let width = natural.clamp(MIN_WIDTH, MAX_WIDTH).min(available);
     let inner = (width - 2.0 * PAD).max(0.0);
-    // Buttons share the footer in equal columns while there are at most
-    // three and every label fits its column.
     let column = (inner - BUTTON_GAP * (n - 1.0)) / n;
     let row = buttons <= 3 && button_widths.iter().all(|w| *w <= column);
 
@@ -1311,7 +2245,14 @@ fn layout_alert(
         0.0
     };
     let gap = if title && message { TITLE_GAP } else { 0.0 };
-    let body = PAD + title_h + gap + message_h + PAD;
+    let text_h = title_h + gap + message_h;
+    let input_top_gap = if has_input && (title || message) {
+        INPUT_GAP
+    } else {
+        0.0
+    };
+    let input_h = if has_input { INPUT_HEIGHT } else { 0.0 };
+    let body = PAD + text_h + input_top_gap + input_h + PAD;
     let buttons_h = if row {
         BUTTON_HEIGHT
     } else {
@@ -1320,7 +2261,11 @@ fn layout_alert(
     let footer_h = PAD + buttons_h + PAD;
     let height = body + footer_h;
     let x = ((view.0 - width) / 2.0).round();
-    let y = ((view.1 - height) / 2.0).round().max(0.0);
+    let visible_h = (view.1 - keyboard_height.max(0.0)).max(height + 2.0 * GUTTER);
+    let y = ((visible_h - height) / 2.0)
+        .min((view.1 - keyboard_height.max(0.0) - height - GUTTER).max(GUTTER))
+        .round()
+        .max(GUTTER.min((view.1 - height).max(0.0)));
     let card = rect(x, y, width, height);
     let footer = rect(x, y + body, width, footer_h);
     let buttons = (0..buttons)
@@ -1349,14 +2294,19 @@ fn layout_alert(
         separator: None,
         title: title.then(|| rect(x + PAD, y + PAD, inner, title_h)),
         message: message.then(|| rect(x + PAD, y + PAD + title_h + gap, inner, message_h)),
+        input: has_input.then(|| {
+            rect(
+                x + PAD,
+                y + PAD + text_h + input_top_gap,
+                inner,
+                INPUT_HEIGHT,
+            )
+        }),
         buttons,
         row,
     }
 }
 
-/// Lays out an action sheet at the bottom of a surface of `view` size: its
-/// text and options in one card, the cancel button (`cancel`) in its own
-/// below.
 fn layout_sheet(
     view: (f32, f32),
     title: bool,
@@ -1451,30 +2401,12 @@ fn layout_sheet(
                 message_h,
             )
         }),
+        input: None,
         buttons,
         row: false,
     }
 }
 
-/// The button Enter presses at first: the last regular button of an alert
-/// (its default action), else the first.
-fn default_button(styles: &[DialogButtonStyle], sheet: bool) -> Option<usize> {
-    if styles.is_empty() {
-        return None;
-    }
-    if sheet {
-        return Some(0);
-    }
-    Some(
-        (0..styles.len())
-            .rev()
-            .find(|i| styles[*i] == DialogButtonStyle::Default)
-            .unwrap_or(0),
-    )
-}
-
-/// The buttons in focus order: a sheet's options, then its cancel button
-/// (as drawn); an alert's in order.
 fn focus_order(count: usize, cancel: Option<usize>, sheet: bool) -> Vec<usize> {
     let mut order: Vec<usize> = (0..count)
         .filter(|i| !sheet || Some(*i) != cancel)
@@ -1485,8 +2417,6 @@ fn focus_order(count: usize, cancel: Option<usize>, sheet: bool) -> Vec<usize> {
     order
 }
 
-/// The button after (`step` 1) or before (-1) `current` in `order`,
-/// wrapping around.
 fn step_focus(order: &[usize], current: Option<usize>, step: isize) -> Option<usize> {
     let n = order.len() as isize;
     if n == 0 {
@@ -1504,10 +2434,10 @@ fn step_focus(order: &[usize], current: Option<usize>, step: isize) -> Option<us
 // ---------------------------------------------------------------------------
 // Dialogs
 
-/// What a press on a dialog started on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
     Button(usize),
+    Input,
     Card,
     Outside,
 }
@@ -1515,42 +2445,68 @@ enum Target {
 struct DialogTexts {
     title: Option<Label>,
     message: Option<Label>,
+    placeholder: Option<Label>,
     buttons: Vec<Label>,
 }
 
-/// An alert or action sheet, hosted by the root over the whole surface
-/// (it takes every pointer event: the dialog is modal).
+type CachedDialogLayout = ((f32, f32), f32, Geometry);
+
 struct DialogItem {
     key: u64,
     serial: u64,
+    host_root: Cell<NodeId>,
     id: u32,
     sheet: bool,
     cancelable: bool,
     cancel: Option<usize>,
-    /// The accent button (an alert's default action).
+    /// The accent button (never auto-falls back to a Destructive button).
     default: Option<usize>,
     styles: Vec<DialogButtonStyle>,
     texts: DialogTexts,
-    /// The geometry of the last frame and the size it was made for (made
-    /// again when the surface's size changes).
-    layout: RefCell<Option<((f32, f32), Geometry)>>,
+    input: Option<RefCell<DialogInputState>>,
+    input_focused: Cell<bool>,
+    input_font_size: f32,
+    input_line: RefCell<Option<(String, Arc<gpui::LineLayout>)>>,
+    input_scroll_x: Cell<f32>,
+    input_drag_anchor: Cell<Option<usize>>,
+    /// The geometry of the last frame and `(size, keyboard_height)`.
+    layout: RefCell<Option<CachedDialogLayout>>,
     hover: Cell<Option<usize>>,
     pressed: Cell<Option<Target>>,
     focus: Cell<Option<usize>>,
-    /// The focus was moved with the keyboard: its ring shows.
     keyboard: Cell<bool>,
     opacity: Cell<f32>,
-    /// Answered: fading out, no more input.
     closing: Cell<bool>,
-    /// The buttons' texts, in order.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     labels: Vec<String>,
 }
 
 impl DialogItem {
+    fn keyboard_height(&self) -> f32 {
+        Surface::by_key(self.key)
+            .map(|s| s.environment.get().keyboard_height.0)
+            .unwrap_or(0.0)
+    }
+
+    fn button_enabled(&self, index: usize) -> bool {
+        let Some(&style) = self.styles.get(index) else {
+            return false;
+        };
+        match &self.input {
+            Some(input) => input.borrow().button_enabled(style),
+            None => true,
+        }
+    }
+
     fn geometry(&self, window: &Window, size: (f32, f32)) -> Geometry {
-        if let Some((s, g)) = &*self.layout.borrow()
+        let kb = if self.input.is_some() {
+            self.keyboard_height()
+        } else {
+            0.0
+        };
+        if let Some((s, cached_kb, g)) = &*self.layout.borrow()
             && *s == size
+            && (*cached_kb - kb).abs() < 0.5
         {
             return g.clone();
         }
@@ -1577,17 +2533,19 @@ impl DialogItem {
                 size,
                 t.title.is_some(),
                 t.message.is_some(),
+                self.input.is_some(),
+                kb,
                 t.buttons.len(),
                 &measure,
             )
         };
-        *self.layout.borrow_mut() = Some((size, geometry.clone()));
+        *self.layout.borrow_mut() = Some((size, kb, geometry.clone()));
         geometry
     }
 
     fn target(&self, x: f32, y: f32) -> Target {
         let layout = self.layout.borrow();
-        let Some((_, g)) = &*layout else {
+        let Some((_, _, g)) = &*layout else {
             return Target::Outside;
         };
         let inside = |r: &nsh_core::Bounds<Points>| {
@@ -1598,6 +2556,8 @@ impl DialogItem {
         };
         if let Some(i) = g.buttons.iter().position(inside) {
             Target::Button(i)
+        } else if g.input.as_ref().is_some_and(inside) {
+            Target::Input
         } else if g.cards.iter().any(inside) {
             Target::Card
         } else {
@@ -1607,27 +2567,29 @@ impl DialogItem {
 
     fn invalidate(&self) {
         if let Some(surface) = Surface::by_key(self.key) {
-            surface.root.changed();
+            host_view(&surface, self.host_root.get()).changed();
+            surface.invalidate();
         }
     }
 
-    /// Answers with button `index` (-1: dismissed), once; after the
-    /// current event, as answering removes the item.
     fn answer(&self, index: i32) {
+        if index >= 0 && !self.button_enabled(index as usize) {
+            return;
+        }
         if self.closing.replace(true) {
             return;
         }
+        let value = self.input.as_ref().map(|i| i.borrow().value.clone());
         let (key, serial, id) = (self.key, self.serial, self.id);
         crate::rt::invoke(move || {
             let Some(surface) = Surface::by_key(key) else {
                 return;
             };
             remove_overlay(&surface, serial);
-            surface.event(ROOT_ID, EventKind::Dialog, dialog_answer(id, index));
+            surface.event(ROOT_ID, EventKind::Dialog, dialog_answer(id, index, value));
         });
     }
 
-    /// Escape: the cancel button, else dismissed when cancelable.
     fn escape(&self) {
         match self.cancel {
             Some(cancel) => self.answer(cancel as i32),
@@ -1636,17 +2598,173 @@ impl DialogItem {
         }
     }
 
+    fn enabled_order(&self) -> Vec<usize> {
+        focus_order(self.styles.len(), self.cancel, self.sheet)
+            .into_iter()
+            .filter(|i| self.button_enabled(*i))
+            .collect()
+    }
+
+    fn handle_input_key(&self, event: &KeyEvent) -> bool {
+        let Some(input_cell) = &self.input else {
+            return false;
+        };
+        if !self.input_focused.get() {
+            return false;
+        }
+        let m = event.modifiers;
+        let cmd = if cfg!(target_os = "macos") {
+            m.meta && !m.ctrl
+        } else {
+            m.ctrl
+        } && !m.alt
+            && !m.alt_graph;
+        match event.vk {
+            VK_ESCAPE => {
+                self.escape();
+                return true;
+            }
+            VK_RETURN => {
+                if let Some(default) = self.default
+                    && self.button_enabled(default)
+                {
+                    self.answer(default as i32);
+                }
+                return true;
+            }
+            VK_TAB => {
+                let order = self.enabled_order();
+                if !order.is_empty() {
+                    self.input_focused.set(false);
+                    let next = if m.shift {
+                        order.last().copied()
+                    } else {
+                        order.first().copied()
+                    };
+                    self.focus.set(next);
+                    self.keyboard.set(true);
+                    self.invalidate();
+                }
+                return true;
+            }
+            VK_BACK => {
+                input_cell.borrow_mut().backspace();
+                self.invalidate();
+                return true;
+            }
+            VK_DELETE => {
+                input_cell.borrow_mut().delete_forward();
+                self.invalidate();
+                return true;
+            }
+            VK_LEFT => {
+                input_cell.borrow_mut().move_left(m.shift);
+                self.invalidate();
+                return true;
+            }
+            VK_RIGHT => {
+                input_cell.borrow_mut().move_right(m.shift);
+                self.invalidate();
+                return true;
+            }
+            VK_HOME => {
+                input_cell.borrow_mut().move_home(m.shift);
+                self.invalidate();
+                return true;
+            }
+            VK_END => {
+                input_cell.borrow_mut().move_end(m.shift);
+                self.invalidate();
+                return true;
+            }
+            VK_A if cmd => {
+                input_cell.borrow_mut().select_all();
+                self.invalidate();
+                return true;
+            }
+            VK_C if cmd => {
+                let sel = input_cell.borrow().selected_text().to_owned();
+                if !sel.is_empty() {
+                    set_clipboard_text(&sel);
+                }
+                return true;
+            }
+            VK_X if cmd => {
+                let sel = {
+                    let mut st = input_cell.borrow_mut();
+                    let s = st.selected_text().to_owned();
+                    if !s.is_empty() {
+                        st.insert("");
+                    }
+                    s
+                };
+                if !sel.is_empty() {
+                    set_clipboard_text(&sel);
+                    self.invalidate();
+                }
+                return true;
+            }
+            VK_V if cmd => {
+                let serial = self.serial;
+                crate::rt::on_app(move |cx| {
+                    read_paste_async(cx, None, move |paste| {
+                        let Some(paste) = paste else {
+                            return;
+                        };
+                        if paste.text.is_empty() {
+                            return;
+                        }
+                        if let Some(OverlayKind::Dialog(dialog)) = find(serial)
+                            && !dialog.closing.get()
+                            && let Some(cell) = &dialog.input
+                        {
+                            cell.borrow_mut().insert(&paste.text);
+                            dialog.invalidate();
+                        }
+                    });
+                });
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn key(&self, event: &KeyEvent) {
         if !event.down || self.closing.get() {
             return;
         }
-        let order = focus_order(self.styles.len(), self.cancel, self.sheet);
+        if self.handle_input_key(event) {
+            return;
+        }
+        let order = self.enabled_order();
         let step = match event.vk {
-            VK_TAB if event.modifiers.shift => -1,
-            VK_TAB | VK_RIGHT | VK_DOWN => 1,
+            VK_TAB if event.modifiers.shift => {
+                if self.input.is_some() && self.focus.get() == order.first().copied() {
+                    self.input_focused.set(true);
+                    self.focus.set(None);
+                    self.keyboard.set(false);
+                    self.invalidate();
+                    return;
+                }
+                -1
+            }
+            VK_TAB => {
+                if self.input.is_some() && self.focus.get() == order.last().copied() {
+                    self.input_focused.set(true);
+                    self.focus.set(None);
+                    self.keyboard.set(false);
+                    self.invalidate();
+                    return;
+                }
+                1
+            }
+            VK_RIGHT | VK_DOWN => 1,
             VK_LEFT | VK_UP => -1,
             VK_RETURN | VK_SPACE => {
-                if let Some(i) = self.focus.get() {
+                if let Some(i) = self.focus.get()
+                    && self.button_enabled(i)
+                {
                     self.answer(i as i32);
                 }
                 return;
@@ -1658,6 +2776,192 @@ impl DialogItem {
         self.keyboard.set(true);
         self.invalidate();
     }
+
+    fn input_inner_rect(&self) -> Option<nsh_core::Bounds<Points>> {
+        use metrics::*;
+        let layout = self.layout.borrow();
+        let (_, _, g) = layout.as_ref()?;
+        let r = g.input?;
+        Some(rect(
+            r.origin.x.0 + INPUT_PAD_X,
+            r.origin.y.0,
+            (r.size.width.0 - 2.0 * INPUT_PAD_X).max(1.0),
+            r.size.height.0,
+        ))
+    }
+
+    fn shape_input_line(&self, text: &str) -> Option<Arc<gpui::LineLayout>> {
+        if text.is_empty() {
+            return None;
+        }
+        if let Some((cached, line)) = &*self.input_line.borrow()
+            && cached == text
+        {
+            return Some(line.clone());
+        }
+        let system = Surface::by_key(self.key)?.text_system.borrow().clone()?;
+        let mut font = gpui::font(SharedString::from(crate::text::ui_family().to_string()));
+        font.weight = FontWeight(400.0);
+        let run = TextRun {
+            len: text.len(),
+            font,
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaper = WindowTextSystem::new(system);
+        let line = shaper.layout_line(text, px(self.input_font_size), &[run], None);
+        *self.input_line.borrow_mut() = Some((text.to_owned(), line.clone()));
+        Some(line)
+    }
+
+    fn x_for_input_byte(&self, text: &str, byte_idx: usize) -> f32 {
+        self.shape_input_line(text)
+            .map(|line| f32::from(line.x_for_index(byte_idx.min(text.len()))))
+            .unwrap_or(0.0)
+    }
+
+    fn hit_input_byte(&self, x: f32) -> Option<usize> {
+        let inner = self.input_inner_rect()?;
+        let state = self.input.as_ref()?.borrow();
+        if state.value.is_empty() {
+            return Some(0);
+        }
+        let scroll_x = self.input_scroll_x.get();
+        let local_x = (x - inner.origin.x.0 + scroll_x).max(0.0);
+        let line = self.shape_input_line(&state.value)?;
+        let mut idx = line.closest_index_for_x(px(local_x)).min(state.value.len());
+        while idx > 0 && !state.value.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        Some(idx)
+    }
+
+    fn draw_input(&self, cx: &mut DrawCx<'_>, r: nsh_core::Bounds<Points>, p: &Palette) {
+        use metrics::*;
+        let Some(input_cell) = &self.input else {
+            return;
+        };
+        let focused = self.input_focused.get();
+        fill_rounded(cx, r, BUTTON_RADIUS, p.button);
+        let (border_color, border_width) = if focused {
+            (p.accent, 1.5)
+        } else {
+            (p.button_stroke, 1.0)
+        };
+        stroke_rounded(cx, r, BUTTON_RADIUS, border_color, border_width);
+
+        let inner = rect(
+            r.origin.x.0 + INPUT_PAD_X,
+            r.origin.y.0,
+            (r.size.width.0 - 2.0 * INPUT_PAD_X).max(1.0),
+            r.size.height.0,
+        );
+        let state = input_cell.borrow();
+        let text = state.value.as_str();
+        if text.is_empty() {
+            self.input_scroll_x.set(0.0);
+            if let Some(ph) = &self.texts.placeholder {
+                ph.draw(cx, inner, p.secondary);
+            }
+            if focused {
+                let caret_h = (self.input_font_size * 1.25).min(r.size.height.0 - 10.0);
+                let caret_y = r.origin.y.0 + ((r.size.height.0 - caret_h) / 2.0).round();
+                cx.fill_rect(
+                    rect(inner.origin.x.0, caret_y, 1.5, caret_h),
+                    [0.0; 4],
+                    p.accent,
+                );
+            }
+            return;
+        }
+
+        let label = Label::new(text, self.input_font_size, 400.0, TextAlign::Left, false);
+        let lines = label.shape(cx.window, f32::INFINITY, cx.color(p.text));
+        let lh = label.line_height();
+        let y = inner.origin.y.0 + ((inner.size.height.0 - lh) / 2.0).round();
+        let (sel_start, sel_end) = (state.selection.start, state.selection.end);
+        let marked = state.marked_range.clone();
+
+        let x_for_byte = |byte_idx: usize| -> f32 {
+            lines
+                .first()
+                .map(|line| f32::from(line.unwrapped_layout.x_for_index(byte_idx)))
+                .unwrap_or(0.0)
+        };
+
+        let caret_x = x_for_byte(state.caret());
+        let scroll_x = (caret_x - (inner.size.width.0 - 4.0)).max(0.0);
+        self.input_scroll_x.set(scroll_x);
+        let sel_span = (focused && sel_start < sel_end)
+            .then(|| {
+                let sx0 = (x_for_byte(sel_start) - scroll_x).clamp(0.0, inner.size.width.0);
+                let sx1 = (x_for_byte(sel_end) - scroll_x).clamp(0.0, inner.size.width.0);
+                (sx1 > sx0).then_some((sx0, sx1))
+            })
+            .flatten();
+        let marked_span = marked.filter(|m| m.start < m.end).and_then(|m| {
+            let mx0 = (x_for_byte(m.start) - scroll_x).clamp(0.0, inner.size.width.0);
+            let mx1 = (x_for_byte(m.end) - scroll_x).clamp(0.0, inner.size.width.0);
+            (mx1 > mx0).then_some((mx0, mx1))
+        });
+
+        // Selection highlight.
+        if let Some((sx0, sx1)) = sel_span {
+            cx.fill_rect(
+                rect(inner.origin.x.0 + sx0, y, sx1 - sx0, lh),
+                [2.0; 4],
+                with_alpha(p.accent, 0.28),
+            );
+        }
+
+        // Paint shaped text clipped to input box.
+        let k = cx.transform_scale();
+        let clip_bounds = cx.rect(
+            inner.origin.x.0,
+            inner.origin.y.0,
+            inner.size.width.0,
+            inner.size.height.0,
+        );
+        for line in lines {
+            let origin = cx.map(inner.origin.x.0 - scroll_x, y);
+            cx.paint(|window, app| {
+                let _ = line.paint(
+                    origin,
+                    px(lh * k),
+                    TextAlign::Left,
+                    Some(clip_bounds),
+                    window,
+                    app,
+                );
+            });
+        }
+
+        // Preedit underline.
+        if let Some((mx0, mx1)) = marked_span {
+            cx.fill_rect(
+                rect(inner.origin.x.0 + mx0, y + lh - 1.5, mx1 - mx0, 1.5),
+                [0.0; 4],
+                p.text,
+            );
+        }
+
+        // Caret.
+        if focused && sel_start == sel_end {
+            let cx_local = (caret_x - scroll_x).clamp(0.0, inner.size.width.0 - 1.5);
+            cx.fill_rect(
+                rect(
+                    inner.origin.x.0 + cx_local,
+                    y + 1.0,
+                    1.5,
+                    (lh - 2.0).max(8.0),
+                ),
+                [0.0; 4],
+                p.accent,
+            );
+        }
+    }
 }
 
 impl Hosted for DialogItem {
@@ -1668,10 +2972,8 @@ impl Hosted for DialogItem {
             return;
         }
         let g = self.geometry(cx.window, size);
-        let p = Palette::new(cx.dark);
+        let p = Palette::for_surface(self.key, cx.dark);
         cx.push_opacity(opacity);
-        // An alert sits over the window undimmed, as a macOS sheet does:
-        // its card's shadow sets it apart. An action sheet dims it.
         if self.sheet {
             cx.fill_rect(rect(0.0, 0.0, size.0, size.1), [0.0; 4], p.scrim);
         }
@@ -1680,7 +2982,6 @@ impl Hosted for DialogItem {
             fill_rounded(cx, *card, RADIUS, p.card);
         }
         if let Some(footer) = g.footer {
-            // The footer's band, its bottom corners the card's.
             cx.fill_rect(footer, [0.0, 0.0, RADIUS, RADIUS], p.footer);
         }
         for card in &g.cards {
@@ -1697,6 +2998,9 @@ impl Hosted for DialogItem {
         if let (Some(l), Some(r)) = (&t.message, g.message) {
             l.draw(cx, r, text_color);
         }
+        if let Some(input_rect) = g.input {
+            self.draw_input(cx, input_rect, &p);
+        }
         let hover = self.hover.get();
         let pressed = match self.pressed.get() {
             Some(Target::Button(i)) => Some(i),
@@ -1704,7 +3008,11 @@ impl Hosted for DialogItem {
         };
         for (i, (label, r)) in t.buttons.iter().zip(&g.buttons).enumerate() {
             let style = self.styles[i];
-            let (is_hover, is_pressed) = (hover == Some(i), pressed == Some(i) && hover == Some(i));
+            let enabled = self.button_enabled(i);
+            let (is_hover, is_pressed) = (
+                enabled && hover == Some(i),
+                enabled && pressed == Some(i) && hover == Some(i),
+            );
             let text = if self.sheet {
                 if is_hover || is_pressed {
                     let a = if is_pressed { 2.0 } else { 1.0 };
@@ -1722,28 +3030,32 @@ impl Hosted for DialogItem {
                 }
             } else {
                 let accent = Some(i) == self.default;
-                let (fill, text) = match style {
+                let (mut fill, mut text) = match style {
                     DialogButtonStyle::Destructive => (p.critical, Color(0xffff_ffff)),
                     _ if accent => (p.accent, p.accent_text),
                     _ => (p.button, p.text),
                 };
                 let filled = accent || style == DialogButtonStyle::Destructive;
-                let fill = match (filled, is_pressed, is_hover) {
-                    (true, true, _) => mix(fill, p.card, 0.2),
-                    (true, false, true) => mix(fill, p.card, 0.1),
-                    (false, true, _) => p.button_pressed,
-                    (false, false, true) => p.button_hover,
-                    _ => fill,
-                };
+                if !enabled {
+                    fill = mix(fill, p.footer, 0.55);
+                    text = mix(text, p.footer, 0.55);
+                } else {
+                    fill = match (filled, is_pressed, is_hover) {
+                        (true, true, _) => mix(fill, p.card, 0.2),
+                        (true, false, true) => mix(fill, p.card, 0.1),
+                        (false, true, _) => p.button_pressed,
+                        (false, false, true) => p.button_hover,
+                        _ => fill,
+                    };
+                    if is_pressed && !filled {
+                        text = p.secondary;
+                    }
+                }
                 fill_rounded(cx, *r, BUTTON_RADIUS, fill);
                 if !filled {
                     stroke_rounded(cx, *r, BUTTON_RADIUS, p.button_stroke, 1.0);
                 }
-                if is_pressed && !filled {
-                    p.secondary
-                } else {
-                    text
-                }
+                text
             };
             let pad = if self.sheet {
                 SHEET_TEXT_PAD
@@ -1760,7 +3072,7 @@ impl Hosted for DialogItem {
                 ),
                 text,
             );
-            if self.keyboard.get() && self.focus.get() == Some(i) {
+            if enabled && self.keyboard.get() && self.focus.get() == Some(i) {
                 let ring = rect(
                     r.origin.x.0 - 3.0,
                     r.origin.y.0 - 3.0,
@@ -1774,7 +3086,6 @@ impl Hosted for DialogItem {
     }
 
     fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
-        // Modal: nothing behind it takes the pointer, until it is answered.
         !self.closing.get()
     }
 
@@ -1784,7 +3095,7 @@ impl Hosted for DialogItem {
         }
         let target = self.target(event.x, event.y);
         let over = match target {
-            Target::Button(i) => Some(i),
+            Target::Button(i) if self.button_enabled(i) => Some(i),
             _ => None,
         };
         if self.hover.replace(over) != over {
@@ -1793,52 +3104,103 @@ impl Hosted for DialogItem {
         match event.kind {
             PointerKind::Down => {
                 self.pressed.set(Some(target));
-                // Pointer input hides the keyboard focus ring.
-                if self.keyboard.replace(false) || over.is_some() {
+                if target == Target::Input
+                    && let Some(cell) = &self.input
+                {
+                    self.input_focused.set(true);
+                    self.focus.set(None);
+                    let hit = self.hit_input_byte(event.x);
+                    if let Some(hit) = hit {
+                        let mut state = cell.borrow_mut();
+                        if event.clicks >= 3 {
+                            state.select_all();
+                            self.input_drag_anchor.set(None);
+                        } else if event.clicks == 2 {
+                            state.unmark();
+                            let (s, e) = nsh_core::text_edit::word_at(&state.value, hit);
+                            state.select_bytes(s, e);
+                            self.input_drag_anchor.set(None);
+                        } else {
+                            let anchor = if event.modifiers.shift {
+                                if state.caret_at_end {
+                                    state.selection.start
+                                } else {
+                                    state.selection.end
+                                }
+                            } else {
+                                hit
+                            };
+                            state.set_caret_byte(hit, event.modifiers.shift);
+                            self.input_drag_anchor.set(Some(anchor));
+                        }
+                    }
+                    if let Some(surface) = Surface::by_key(self.key) {
+                        let root = self.host_root.get();
+                        surface.request_window_focus((root != ROOT_ID).then_some(root));
+                    }
                     self.invalidate();
+                } else {
+                    self.input_drag_anchor.set(None);
+                    if self.keyboard.replace(false) || over.is_some() {
+                        self.invalidate();
+                    }
                 }
             }
             PointerKind::Up => {
+                self.input_drag_anchor.set(None);
                 let pressed = self.pressed.take();
                 match (pressed, target) {
-                    (Some(Target::Button(a)), Target::Button(b)) if a == b => self.answer(a as i32),
+                    (Some(Target::Button(a)), Target::Button(b))
+                        if a == b && self.button_enabled(a) =>
+                    {
+                        self.answer(a as i32)
+                    }
                     (Some(Target::Outside), Target::Outside) if self.cancelable => self.answer(-1),
                     _ => {}
                 }
                 self.invalidate();
             }
             PointerKind::Cancel | PointerKind::Leave => {
+                self.input_drag_anchor.set(None);
                 self.pressed.set(None);
                 self.hover.set(None);
                 self.invalidate();
             }
-            PointerKind::Move => {}
+            PointerKind::Move => {
+                if let Some(anchor) = self.input_drag_anchor.get()
+                    && let Some(cell) = &self.input
+                    && let Some(hit) = self.hit_input_byte(event.x)
+                {
+                    cell.borrow_mut().select_bytes(anchor, hit);
+                    self.invalidate();
+                }
+            }
         }
         true
     }
 
-    fn cursor(&self, _x: f32, _y: f32) -> Option<Cursor> {
-        Some(Cursor::Arrow)
+    fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
+        Some(match self.target(x, y) {
+            Target::Input => Cursor::Text,
+            Target::Button(i) if !self.button_enabled(i) => Cursor::NotAllowed,
+            _ => Cursor::Arrow,
+        })
     }
 }
 
-/// Shows `dialog` over the surface: a card in the middle (an alert) or at
-/// the bottom (an action sheet) over a dimmed backdrop. Answers the
-/// button's index; -1 when dismissed (a click outside or Escape, when
-/// cancelable); Escape presses the cancel button when there is one.
 fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
-    // `AlertDialog` always brings the app's actions (it rejects none): no
-    // label of NSH's own.
     let buttons = &dialog.buttons[..];
     let styles: Vec<DialogButtonStyle> = buttons.iter().map(|b| b.style).collect();
     let cancel = styles.iter().position(|s| *s == DialogButtonStyle::Cancel);
     let fs = surface.font_scale();
     let sheet = dialog.sheet;
+    let dialog_input = if sheet { None } else { dialog.input.as_ref() };
     let (title_size, title_weight, text_align) = if sheet {
         (13.0, 400.0, TextAlign::Center)
     } else {
         (20.0, 600.0, TextAlign::Left)
     };
+    let input_font_size = 14.0 * fs;
     let texts = DialogTexts {
         title: dialog
             .title
@@ -1853,6 +3215,10 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
                 true,
             )
         }),
+        placeholder: dialog_input
+            .and_then(|i| i.placeholder.as_deref())
+            .filter(|p| !p.is_empty())
+            .map(|p| Label::new(p, input_font_size, 400.0, TextAlign::Left, false)),
         buttons: buttons
             .iter()
             .map(|b| {
@@ -1865,11 +3231,27 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             })
             .collect(),
     };
-    let default = default_button(&styles, sheet);
+    let default = if sheet {
+        None
+    } else {
+        dialog_policy::default_button_index(buttons)
+    };
+    let initial_focus = if dialog_input.is_some() {
+        None
+    } else {
+        dialog_policy::initial_focus_button_index(buttons)
+    };
+    let input_state = dialog_input.map(|i| RefCell::new(DialogInputState::from_request(i)));
+    let has_input = input_state.is_some();
+    let host_root = crate::window::active_dialog_root(surface);
+    if has_input {
+        surface.request_window_focus((host_root != ROOT_ID).then_some(host_root));
+    }
     let serial = next_serial();
     let item = Rc::new(DialogItem {
         key: surface.key(),
         serial,
+        host_root: Cell::new(host_root),
         id: dialog.id,
         sheet,
         cancelable: dialog.cancelable,
@@ -1877,20 +3259,186 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
         default: if sheet { None } else { default },
         styles,
         texts,
+        input: input_state,
+        input_focused: Cell::new(has_input),
+        input_font_size,
+        input_line: RefCell::new(None),
+        input_scroll_x: Cell::new(0.0),
+        input_drag_anchor: Cell::new(None),
         layout: RefCell::new(None),
         hover: Cell::new(None),
         pressed: Cell::new(None),
-        focus: Cell::new(default),
+        focus: Cell::new(initial_focus),
         keyboard: Cell::new(false),
         opacity: Cell::new(0.0),
         closing: Cell::new(false),
         labels: buttons.iter().map(|b| b.text.clone()).collect(),
     });
-    add_overlay(surface, serial, OverlayKind::Dialog(item));
+    add_overlay(surface, serial, host_root, OverlayKind::Dialog(item));
 }
 
-/// Whether the newest dialog on `surface` was drawn (laid out), or there
-/// is none.
+fn current_root(surface: &Surface) -> NodeId {
+    crate::window::entered(surface).unwrap_or(ROOT_ID)
+}
+
+fn topmost_dialog_on(surface: &Surface, root_id: NodeId) -> Option<Rc<DialogItem>> {
+    OVERLAYS.with(|o| {
+        o.borrow().iter().rev().find_map(|o| match &o.kind {
+            OverlayKind::Dialog(d)
+                if o.key == surface.key() && o.host_root.get() == root_id && !d.closing.get() =>
+            {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// DialogInput IME Handler (`gpui::EntityInputHandler` delegation)
+
+pub(crate) mod dialog_ime {
+    use super::*;
+
+    fn active_dialog(surface: &Surface) -> Option<Rc<DialogItem>> {
+        let top = topmost_dialog_on(surface, current_root(surface))?;
+        (top.input.is_some() && top.input_focused.get()).then_some(top)
+    }
+
+    pub(crate) fn active(surface: &Surface) -> bool {
+        active_dialog(surface).is_some()
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn char_input(surface: &Surface, text: &str) {
+        if let Some(dialog) = active_dialog(surface)
+            && let Some(cell) = &dialog.input
+        {
+            cell.borrow_mut().insert(text);
+            dialog.invalidate();
+        }
+    }
+
+    pub(crate) fn text_for_range(
+        surface: &Surface,
+        range: std::ops::Range<usize>,
+        adjusted: &mut Option<std::ops::Range<usize>>,
+    ) -> Option<String> {
+        let dialog = active_dialog(surface)?;
+        let state = dialog.input.as_ref()?.borrow();
+        let (text, clamped) = state.text_for_utf16_range(range);
+        *adjusted = Some(clamped);
+        Some(text)
+    }
+
+    pub(crate) fn selected_text_range(surface: &Surface) -> Option<gpui::UTF16Selection> {
+        let dialog = active_dialog(surface)?;
+        let state = dialog.input.as_ref()?.borrow();
+        Some(gpui::UTF16Selection {
+            range: state.selection_utf16(),
+            reversed: !state.caret_at_end && state.has_selection(),
+        })
+    }
+
+    pub(crate) fn marked_text_range(surface: &Surface) -> Option<std::ops::Range<usize>> {
+        let dialog = active_dialog(surface)?;
+        let state = dialog.input.as_ref()?.borrow();
+        state.marked_utf16()
+    }
+
+    pub(crate) fn unmark_text(surface: &Surface) {
+        if let Some(dialog) = active_dialog(surface)
+            && let Some(cell) = &dialog.input
+        {
+            cell.borrow_mut().unmark();
+            dialog.invalidate();
+        }
+    }
+
+    pub(crate) fn replace_text_in_range(
+        surface: &Surface,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+    ) {
+        if let Some(dialog) = active_dialog(surface)
+            && let Some(cell) = &dialog.input
+        {
+            cell.borrow_mut().replace_utf16(range, text);
+            dialog.invalidate();
+        }
+    }
+
+    pub(crate) fn replace_and_mark_text_in_range(
+        surface: &Surface,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        selected: Option<std::ops::Range<usize>>,
+    ) {
+        if let Some(dialog) = active_dialog(surface)
+            && let Some(cell) = &dialog.input
+        {
+            cell.borrow_mut()
+                .replace_and_mark_utf16(range, text, selected);
+            dialog.invalidate();
+        }
+    }
+
+    pub(crate) fn bounds_for_range(
+        surface: &Surface,
+        range: std::ops::Range<usize>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let dialog = active_dialog(surface)?;
+        let inner = dialog.input_inner_rect()?;
+        let state = dialog.input.as_ref()?.borrow();
+        let (ox, oy) = surface.origin.get();
+        let lh = (dialog.input_font_size * 1.33).round();
+        let y = inner.origin.y.0 + ((inner.size.height.0 - lh) / 2.0).round();
+        let caret_x = dialog.x_for_input_byte(&state.value, state.caret());
+        let scroll_x = (caret_x - (inner.size.width.0 - 4.0)).max(0.0);
+        dialog.input_scroll_x.set(scroll_x);
+        let bytes = state.utf16_range_to_bytes(range);
+        let x0 = (dialog.x_for_input_byte(&state.value, bytes.start) - scroll_x)
+            .clamp(0.0, inner.size.width.0);
+        let x1 = (dialog.x_for_input_byte(&state.value, bytes.end) - scroll_x)
+            .clamp(0.0, inner.size.width.0);
+        let width = (x1 - x0).abs().max(1.5);
+        Some(gpui::Bounds::new(
+            gpui::point(px(ox + inner.origin.x.0 + x0.min(x1)), px(oy + y)),
+            gpui::size(px(width), px(lh)),
+        ))
+    }
+
+    pub(crate) fn character_index_for_point(
+        surface: &Surface,
+        point: gpui::Point<gpui::Pixels>,
+    ) -> Option<usize> {
+        let dialog = active_dialog(surface)?;
+        let (ox, _oy) = surface.origin.get();
+        let byte_idx = dialog.hit_input_byte(f32::from(point.x) - ox)?;
+        let state = dialog.input.as_ref()?.borrow();
+        Some(state.byte_to_utf16_offset(byte_idx))
+    }
+
+    pub(crate) fn set_selected_text_range(surface: &Surface, range: std::ops::Range<usize>) {
+        if let Some(dialog) = active_dialog(surface)
+            && let Some(cell) = &dialog.input
+        {
+            cell.borrow_mut().set_selection_utf16(range);
+            dialog.invalidate();
+        }
+    }
+
+    pub(crate) fn text_length_utf16(surface: &Surface) -> Option<usize> {
+        let dialog = active_dialog(surface)?;
+        let state = dialog.input.as_ref()?.borrow();
+        Some(state.utf16_len())
+    }
+
+    pub(crate) fn configuration() -> gpui::TextInputConfiguration {
+        gpui::TextInputConfiguration::default()
+    }
+}
+
 #[cfg(feature = "dev")]
 pub(crate) fn dialog_drawn(surface: &Surface) -> bool {
     OVERLAYS
@@ -1905,9 +3453,6 @@ pub(crate) fn dialog_drawn(surface: &Surface) -> bool {
         .unwrap_or(true)
 }
 
-/// Where a user presses to answer the newest dialog on `surface` (root
-/// points): the middle of its button titled `button`, or outside its card
-/// to close it without one (`None`; only a dialog that can be closed so).
 #[cfg(feature = "dev")]
 pub(crate) fn dialog_point(
     surface: &Rc<Surface>,
@@ -1924,7 +3469,7 @@ pub(crate) fn dialog_point(
         })
         .ok_or("no dialog is shown")?;
     let layout = dialog.layout.borrow();
-    let (_, geometry) = layout.as_ref().ok_or("the dialog is not drawn yet")?;
+    let (_, _, geometry) = layout.as_ref().ok_or("the dialog is not drawn yet")?;
     match button {
         Some(text) => {
             let index = dialog
@@ -1946,30 +3491,448 @@ pub(crate) fn dialog_point(
     }
 }
 
-/// Keys while a dialog shows over the app (it is modal: every key goes to
-/// it). Enter and Space press the focused button (the default action at
-/// first), Escape cancels, Tab and the arrows move between the buttons.
-/// True when handled.
-pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
-    let top = OVERLAYS.with(|o| {
-        o.borrow().iter().rev().find_map(|o| match &o.kind {
-            OverlayKind::Dialog(d) if o.key == surface.key() && !d.closing.get() => Some(d.clone()),
-            _ => None,
+// ---------------------------------------------------------------------------
+// Floating edit menu (`Command::OpenEditMenu` / `Command::CloseEditMenu`)
+
+struct EditMenuGeometry {
+    pill: nsh_core::Bounds<Points>,
+    buttons: Vec<nsh_core::Bounds<Points>>,
+}
+
+struct EditMenuItem {
+    key: u64,
+    serial: u64,
+    host_root: Cell<NodeId>,
+    target: NodeId,
+    anchor: nsh_core::Bounds<Points>,
+    actions: Vec<nsh_core::EditAction>,
+    labels: Vec<Label>,
+    layout: RefCell<Option<((f32, f32), EditMenuGeometry)>>,
+    hover: Cell<Option<usize>>,
+    pressed: Cell<Option<usize>>,
+    opacity: Cell<f32>,
+    closing: Cell<bool>,
+}
+
+impl EditMenuItem {
+    fn geometry(&self, window: &Window, size: (f32, f32)) -> EditMenuGeometry {
+        if let Some((s, g)) = &*self.layout.borrow()
+            && *s == size
+        {
+            return EditMenuGeometry {
+                pill: g.pill,
+                buttons: g.buttons.clone(),
+            };
+        }
+        const PAD_X: f32 = 12.0;
+        const PILL_H: f32 = 34.0;
+        const GAP_Y: f32 = 8.0;
+        const MARGIN: f32 = 8.0;
+        let widths: Vec<f32> = self
+            .labels
+            .iter()
+            .map(|l| (l.measure(window, f32::INFINITY).0 + 2.0 * PAD_X).max(44.0))
+            .collect();
+        let total_w: f32 = widths
+            .iter()
+            .sum::<f32>()
+            .min((size.0 - 2.0 * MARGIN).max(1.0));
+        let anchor_cx = self.anchor.origin.x.0 + self.anchor.size.width.0 / 2.0;
+        let x = (anchor_cx - total_w / 2.0)
+            .clamp(MARGIN, (size.0 - total_w - MARGIN).max(MARGIN))
+            .round();
+        let above = self.anchor.origin.y.0 - PILL_H - GAP_Y;
+        let below = self.anchor.origin.y.0 + self.anchor.size.height.0 + GAP_Y;
+        let y = if above >= MARGIN {
+            above
+        } else if below + PILL_H <= size.1 - MARGIN {
+            below
+        } else {
+            (size.1 - PILL_H - MARGIN).max(MARGIN)
+        }
+        .round();
+        let pill = rect(x, y, total_w, PILL_H);
+        let mut bx = x;
+        let mut buttons = Vec::with_capacity(widths.len());
+        let scale = if widths.iter().sum::<f32>() > total_w {
+            total_w / widths.iter().sum::<f32>().max(1.0)
+        } else {
+            1.0
+        };
+        for w in widths {
+            let bw = (w * scale).max(1.0);
+            buttons.push(rect(bx, y, bw, PILL_H));
+            bx += bw;
+        }
+        *self.layout.borrow_mut() = Some((
+            size,
+            EditMenuGeometry {
+                pill,
+                buttons: buttons.clone(),
+            },
+        ));
+        EditMenuGeometry { pill, buttons }
+    }
+
+    fn hit_button(&self, x: f32, y: f32) -> Option<usize> {
+        let layout = self.layout.borrow();
+        let (_, g) = layout.as_ref()?;
+        g.buttons.iter().position(|r| {
+            x >= r.origin.x.0
+                && y >= r.origin.y.0
+                && x < r.origin.x.0 + r.size.width.0
+                && y < r.origin.y.0 + r.size.height.0
         })
+    }
+
+    fn inside_pill(&self, x: f32, y: f32) -> bool {
+        let layout = self.layout.borrow();
+        let Some((_, g)) = layout.as_ref() else {
+            return false;
+        };
+        let r = g.pill;
+        x >= r.origin.x.0
+            && y >= r.origin.y.0
+            && x < r.origin.x.0 + r.size.width.0
+            && y < r.origin.y.0 + r.size.height.0
+    }
+
+    fn invalidate(&self) {
+        if let Some(surface) = Surface::by_key(self.key) {
+            host_view(&surface, self.host_root.get()).changed();
+            surface.invalidate();
+        }
+    }
+
+    fn dismiss(&self) {
+        if self.closing.replace(true) {
+            return;
+        }
+        let (key, serial) = (self.key, self.serial);
+        crate::rt::invoke(move || {
+            if let Some(surface) = Surface::by_key(key) {
+                drop_overlay(&surface, serial);
+            }
+        });
+    }
+
+    fn choose(&self, index: usize) {
+        let Some(&action) = self.actions.get(index) else {
+            return;
+        };
+        if self.closing.replace(true) {
+            return;
+        }
+        let (key, serial, target) = (self.key, self.serial, self.target);
+        crate::rt::invoke(move || {
+            let Some(surface) = Surface::by_key(key) else {
+                return;
+            };
+            drop_overlay(&surface, serial);
+            if action == nsh_core::EditAction::Paste {
+                if let Some(view) = surface.view(target)
+                    && view.kind() == nsh_core::ViewKind::Input
+                {
+                    crate::text_input::paste_view(&surface, &view);
+                    return;
+                }
+                let surface_key = surface.key();
+                crate::rt::on_app(move |cx| {
+                    read_paste_async(cx, None, move |paste| {
+                        let Some(paste) = paste else {
+                            return;
+                        };
+                        let Some(surface) = Surface::by_key(surface_key) else {
+                            return;
+                        };
+                        if let Some(view) = surface.view(target) {
+                            if view.state().events.contains(EventKind::Paste) {
+                                surface.event(
+                                    target,
+                                    EventKind::Paste,
+                                    EventPayload::Paste(Box::new(paste)),
+                                );
+                            } else if !paste.text.is_empty()
+                                && view.state().events.contains(EventKind::TextInput)
+                            {
+                                surface.event(
+                                    target,
+                                    EventKind::TextInput,
+                                    EventPayload::Map(vec![(
+                                        "text",
+                                        PayloadValue::Str(paste.text),
+                                    )]),
+                                );
+                            }
+                        }
+                    });
+                });
+                return;
+            }
+            surface.event(
+                target,
+                EventKind::EditAction,
+                EventPayload::Map(vec![(
+                    "action",
+                    PayloadValue::Str(action.js_name().to_owned()),
+                )]),
+            );
+        });
+    }
+}
+
+impl Hosted for EditMenuItem {
+    fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
+        let opacity = self.opacity.get();
+        if opacity <= 0.0 {
+            return;
+        }
+        let g = self.geometry(cx.window, size);
+        let p = Palette::for_surface(self.key, cx.dark);
+        const RADIUS: f32 = 8.0;
+        cx.push_opacity(opacity);
+        draw_shadow(cx, g.pill, RADIUS, 4.0, if cx.dark { 0.5 } else { 0.2 });
+        fill_rounded(cx, g.pill, RADIUS, p.card);
+        stroke_rounded(cx, g.pill, RADIUS, p.stroke, 1.0);
+        let hover = self.hover.get();
+        let pressed = self.pressed.get();
+        for (i, (label, r)) in self.labels.iter().zip(&g.buttons).enumerate() {
+            if i > 0 {
+                cx.fill_rect(
+                    rect(
+                        r.origin.x.0,
+                        r.origin.y.0 + 6.0,
+                        1.0,
+                        r.size.height.0 - 12.0,
+                    ),
+                    [0.0; 4],
+                    p.separator,
+                );
+            }
+            if pressed == Some(i) || hover == Some(i) {
+                let inset = rect(
+                    r.origin.x.0 + 2.0,
+                    r.origin.y.0 + 2.0,
+                    (r.size.width.0 - 4.0).max(0.0),
+                    (r.size.height.0 - 4.0).max(0.0),
+                );
+                let fill = if pressed == Some(i) {
+                    p.button_pressed
+                } else {
+                    p.row_hover
+                };
+                fill_rounded(cx, inset, RADIUS - 2.0, fill);
+            }
+            label.draw(cx, *r, p.text);
+        }
+        cx.pop();
+    }
+
+    fn hit(&self, x: f32, y: f32, _size: (f32, f32)) -> bool {
+        if self.closing.get() {
+            return false;
+        }
+        self.inside_pill(x, y)
+    }
+
+    fn pointer(&self, event: &ItemPointer) -> bool {
+        if self.closing.get() {
+            return false;
+        }
+        let over = self.hit_button(event.x, event.y);
+        if self.hover.replace(over) != over {
+            self.invalidate();
+        }
+        match event.kind {
+            PointerKind::Down => {
+                if over.is_some() {
+                    self.pressed.set(over);
+                    self.invalidate();
+                    return true;
+                }
+                self.dismiss();
+                false
+            }
+            PointerKind::Up => {
+                let pressed = self.pressed.take();
+                if let (Some(a), Some(b)) = (pressed, over)
+                    && a == b
+                {
+                    self.choose(a);
+                }
+                self.invalidate();
+                true
+            }
+            PointerKind::Cancel | PointerKind::Leave => {
+                self.pressed.set(None);
+                self.hover.set(None);
+                self.invalidate();
+                true
+            }
+            PointerKind::Move => over.is_some(),
+        }
+    }
+
+    fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
+        self.inside_pill(x, y).then_some(Cursor::Hand)
+    }
+}
+
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    target: NodeId,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    close_edit_menu(surface);
+    if actions.is_empty() {
+        return;
+    }
+    let fs = surface.font_scale();
+    let ordered: Vec<nsh_core::EditAction> = [
+        nsh_core::EditAction::Cut,
+        nsh_core::EditAction::Copy,
+        nsh_core::EditAction::Paste,
+        nsh_core::EditAction::SelectAll,
+    ]
+    .into_iter()
+    .filter(|a| actions.contains(a))
+    .collect();
+    if ordered.is_empty() {
+        return;
+    }
+    let labels = ordered
+        .iter()
+        .map(|a| {
+            let text = match a {
+                nsh_core::EditAction::Cut => "Cut",
+                nsh_core::EditAction::Copy => "Copy",
+                nsh_core::EditAction::Paste => "Paste",
+                nsh_core::EditAction::SelectAll => "Select All",
+                _ => a.js_name(),
+            };
+            Label::new(text, 13.0 * fs, 500.0, TextAlign::Center, false)
+        })
+        .collect();
+    let serial = next_serial();
+    let host_root = surface.input_root().id();
+    let item = Rc::new(EditMenuItem {
+        key: surface.key(),
+        serial,
+        host_root: Cell::new(host_root),
+        target,
+        anchor: bounds,
+        actions: ordered,
+        labels,
+        layout: RefCell::new(None),
+        hover: Cell::new(None),
+        pressed: Cell::new(None),
+        opacity: Cell::new(0.0),
+        closing: Cell::new(false),
     });
-    match top {
+    add_overlay(surface, serial, host_root, OverlayKind::EditMenu(item));
+}
+
+pub(crate) fn close_edit_menu(surface: &Surface) -> bool {
+    let serials: Vec<u64> = OVERLAYS.with(|o| {
+        o.borrow()
+            .iter()
+            .filter_map(|o| match &o.kind {
+                OverlayKind::EditMenu(m) if o.key == surface.key() && !m.closing.get() => {
+                    Some(o.serial)
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    if serials.is_empty() {
+        return false;
+    }
+    for serial in serials {
+        drop_overlay(surface, serial);
+    }
+    true
+}
+
+fn close_edit_menu_on(surface: &Surface, root_id: NodeId) -> bool {
+    let serials: Vec<u64> = OVERLAYS.with(|o| {
+        o.borrow()
+            .iter()
+            .filter_map(|o| match &o.kind {
+                OverlayKind::EditMenu(m)
+                    if o.key == surface.key()
+                        && o.host_root.get() == root_id
+                        && !m.closing.get() =>
+                {
+                    Some(o.serial)
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    if serials.is_empty() {
+        return false;
+    }
+    for serial in serials {
+        drop_overlay(surface, serial);
+    }
+    true
+}
+
+pub(crate) fn handle_back(surface: &Rc<Surface>) -> bool {
+    let root = current_root(surface);
+    if close_edit_menu_on(surface, root) {
+        return true;
+    }
+    match topmost_dialog_on(surface, root) {
         Some(dialog) => {
-            dialog.key(event);
+            dialog.escape();
             true
         }
         None => false,
     }
 }
 
-/// Puts `text` on the clipboard (soon: GPUI's app is not at hand). True
-/// when it will be.
-pub(crate) fn set_clipboard_text(text: &str) -> bool {
-    let text = text.to_owned();
-    crate::rt::on_app(move |cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)));
-    true
+/// Outcome of delivering a hardware key event to an active modal dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialogKeyOutcome {
+    /// No modal dialog (or dismissible edit menu) handled the key.
+    NotOpen,
+    /// Handled by the dialog (stop propagation & prevent default).
+    Consumed,
+    /// Modal dialog owns focus with an active text field: block underlying
+    /// views/shortcuts, but let GPUI deliver printable text to `EntityInputHandler`.
+    PassToIme,
+}
+
+impl DialogItem {
+    fn key_outcome(&self, event: &KeyEvent) -> DialogKeyOutcome {
+        if !event.down || self.closing.get() {
+            return DialogKeyOutcome::Consumed;
+        }
+        if self.input.is_some() && self.input_focused.get() {
+            if self.handle_input_key(event) {
+                return DialogKeyOutcome::Consumed;
+            }
+            let m = event.modifiers;
+            if (!m.ctrl && !m.meta && !m.alt) || m.alt_graph {
+                return DialogKeyOutcome::PassToIme;
+            }
+            return DialogKeyOutcome::Consumed;
+        }
+        self.key(event);
+        DialogKeyOutcome::Consumed
+    }
+}
+
+pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> DialogKeyOutcome {
+    let root = current_root(surface);
+    if let Some(dialog) = topmost_dialog_on(surface, root) {
+        return dialog.key_outcome(event);
+    }
+    if event.down && event.vk == VK_ESCAPE && close_edit_menu_on(surface, root) {
+        DialogKeyOutcome::Consumed
+    } else {
+        DialogKeyOutcome::NotOpen
+    }
 }

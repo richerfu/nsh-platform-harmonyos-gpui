@@ -40,6 +40,15 @@ export interface WebCommand {
   path?: string | null;
 }
 
+export interface WebSchemeResponse {
+  reqId: number;
+  status: number;
+  statusText: string;
+  mimeType: string;
+  headers: WebHeader[];
+  bodyBase64: string;
+}
+
 export interface WebDownloadPayload {
   state: string;
   id: string;
@@ -66,6 +75,9 @@ export interface WebEventPayload {
   download?: WebDownloadPayload;
   x?: number;
   y?: number;
+  reqId?: number;
+  method?: string;
+  range?: string;
 }
 
 export interface SystemReply {
@@ -93,6 +105,7 @@ export interface SystemRequest {
   op: string;
   paths?: string[];
   text?: string;
+  html?: string;
   uri?: string;
   name?: string;
   title?: string;
@@ -104,6 +117,7 @@ export interface SystemRequest {
   lang?: string;
   interim?: boolean;
   ephemeral?: boolean;
+  contents?: string;
 }
 
 export interface SpeechReply extends SystemReply {
@@ -111,6 +125,49 @@ export interface SpeechReply extends SystemReply {
   text?: string;
   final?: boolean;
   error?: string;
+}
+
+export interface ClipboardReply extends SystemReply {
+  has?: boolean;
+  denied?: boolean;
+  text?: string;
+  html?: string;
+  uri?: string;
+  width?: number;
+  height?: number;
+  tooLarge?: number;
+  files?: string;
+  pastedFiles?: string;
+}
+
+export interface ExtractedPasteData {
+  text: string;
+  html?: string;
+  files?: string;
+  pastedFiles?: string;
+  image?: string;
+  tooLarge?: number;
+}
+
+export interface NotificationReply extends SystemReply {
+  permission?: string;
+  shown?: boolean;
+  pressed?: string;
+}
+
+export interface PickedDescriptor {
+  fd: number;
+  name: string;
+  mime?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface ImagePickOptions {
+  limit: number;
+  maxDimension?: number;
+  quality?: number;
+  compatible?: boolean;
 }
 
 export interface WireTrayIcon {
@@ -161,6 +218,7 @@ export interface NshWebContext {
 export interface WebViewsDriver {
   remove(ids: number[], context: NshWebContext): void;
   update(states: WebSettings[], commands: WebCommand[], context: NshWebContext): void;
+  schemeResponse(targetId: number, response: WebSchemeResponse): void;
   dispose(context: NshWebContext): void;
 }
 
@@ -192,6 +250,29 @@ export interface TrayDriver {
   enqueueSet(cmd: TrayCommand): void;
   enqueueRemove(): void;
   removeSync(): void;
+}
+
+export interface ClipboardDriver {
+  writeTextHtml(text: string, html?: string): Promise<boolean>;
+  hasType(kind: string): boolean;
+  execute(
+    key: number,
+    op: string,
+    live: () => boolean,
+    maxBytes?: number,
+  ): Promise<ClipboardReply>;
+  cancel(key: number): void;
+  close(): void;
+}
+
+export interface NotificationsDriver {
+  permission(ask: boolean): Promise<NotificationReply>;
+  show(name: string, title: string, body: string, silent: boolean): Promise<NotificationReply>;
+  cancel(name: string): Promise<void>;
+  cancelAll(): Promise<void>;
+  badge(count: number): Promise<void>;
+  listen(listener?: (reply: NotificationReply) => void): void;
+  close(): void;
 }
 
 export function supportsFolderSelection(): boolean {

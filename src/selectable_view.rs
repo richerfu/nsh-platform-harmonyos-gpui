@@ -80,6 +80,9 @@ struct Active {
     /// The ends' texts, whose virtual list rows stay rendered while
     /// scrolled away: recycled, they would show other items.
     kept: KeptRows,
+    /// Selection-related props (`continues_text`, `document_line`,
+    /// `selection_document`) changed since [`seen`](Self::seen) was captured.
+    props_dirty: bool,
 }
 
 /// A press in an area, while the button is down.
@@ -330,6 +333,7 @@ fn with_area<R>(surface: u64, area: &NshView, f: impl FnOnce(&mut Active) -> R) 
             reported_ends: None,
             reported_dragging: false,
             kept: KeptRows::default(),
+            props_dirty: false,
         });
         (old, f(a))
     });
@@ -762,6 +766,26 @@ pub(crate) fn window_pressed(surface: &Surface, x: f32, y: f32) {
     }
 }
 
+/// `ViewProps` changed on `view`: clears an active selection if its area
+/// stopped being selectable, or marks the active area's snapshot stale so
+/// `continues_text` / `document_line` / `selection_document` updates are
+/// reconciled at the end of the batch.
+pub(crate) fn props_changed(surface: &Surface, view: &NshView) {
+    let disabled = ACTIVE.with_borrow_mut(|active| {
+        let Some(a) = active.as_mut().filter(|a| a.surface == surface.key()) else {
+            return false;
+        };
+        if a.area == *view && !view.state().props.selectable_view {
+            return true;
+        }
+        a.props_dirty = true;
+        false
+    });
+    if disabled {
+        clear_all();
+    }
+}
+
 /// A batch was applied to `surface`: the active area's texts may have
 /// changed (new content, texts added or gone), or the area itself gone.
 pub(crate) fn batch_applied(surface: &Surface) {
@@ -771,7 +795,7 @@ pub(crate) fn batch_applied(surface: &Surface) {
             Some(texts) if a.area.state().props.selectable_view => texts,
             _ => return Some(()),
         };
-        if !texts.same(&a.seen) {
+        if std::mem::take(&mut a.props_dirty) || !texts.same(&a.seen) {
             a.model.texts_changed(&texts);
             a.seen = texts.seen();
             highlight(&mut a.highlighted, &a.model, &texts);
@@ -799,15 +823,19 @@ fn select_all(surface: u64, area: &NshView) {
     });
 }
 
-/// The selected text of the active area of `surface`, if any is selected.
-fn selected_text(surface: u64) -> Option<String> {
+fn selected_text_and_html(surface: u64) -> Option<(String, Option<String>)> {
     ACTIVE.with_borrow(|active| {
         let a = active.as_ref().filter(|a| a.surface == surface)?;
         if a.model.is_empty() {
             return None;
         }
         let texts = AreaTexts::of(&a.area)?;
-        Some(a.model.text(&texts)).filter(|t| !t.is_empty())
+        let text = a.model.text(&texts);
+        if text.is_empty() {
+            return None;
+        }
+        let html = a.model.html(&texts);
+        Some((text, html))
     })
 }
 
@@ -862,8 +890,8 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
             label: "".into(),
             enabled: selected,
             action: Rc::new(move |s| {
-                if let Some(text) = selected_text(s.key()) {
-                    crate::system::set_clipboard_text(&text);
+                if let Some((text, html)) = selected_text_and_html(s.key()) {
+                    crate::system::set_clipboard_item(&text, html.as_deref());
                 }
             }),
         },
@@ -909,8 +937,8 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     } && !m.alt;
     match event.vk {
         VK_C | VK_INSERT if command && !empty => {
-            if let Some(text) = selected_text(key) {
-                crate::system::set_clipboard_text(&text);
+            if let Some((text, html)) = selected_text_and_html(key) {
+                crate::system::set_clipboard_item(&text, html.as_deref());
             }
         }
         VK_A if command => select_all(key, &area),

@@ -268,23 +268,30 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let (step, deadline) = {
+    let drawn = surface.is_draw_tick();
+    let (step, deadline, landed) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
+        let moving = live.frame_target().is_some();
         if inherited {
             live.leave_with_ancestor();
         }
         // Finishing clears `ticking`: returning done drops the frame
         // client.
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let step = if drawn {
+            live.step_frame(now, &mut s.frame, &mut s.style)
+        } else {
+            live.step(now, &mut s.frame, &mut s.style)
+        };
+        let landed = moving && live.frame_target().is_none();
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);
         }
-        (step, deadline)
+        (step, deadline, landed)
     };
 
     if step.removed {
@@ -295,6 +302,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
             Err(_) => view.unparent(),
         }
         return Next::Done;
+    }
+    if step.resized {
+        crate::shader::resized(surface, view);
+    }
+    if landed && view.kind() == ViewKind::Image {
+        crate::image::resized(surface, view);
     }
     view.moved();
     match deadline {

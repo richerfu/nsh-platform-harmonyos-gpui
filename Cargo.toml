@@ -34,7 +34,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-js = ["nsh-engine/js-core"]
+js = ["nsh-engine/js-core", "dep:nsh-package"]
 speech = ["dep:nsh-extra"]
 dev = ["backend", "dep:openharmony-ability-plugin-window", "dep:nsh-dev", "dep:nsh-testing"]
 net = ["nsh-core/loader", "nsh-engine/net"]
@@ -53,7 +53,7 @@ websocket = ["nsh-core/websocket", "nsh-engine/websocket"]
 updater = ["nsh-core/updater", "nsh-engine/updater"]
 backend = ["js", "net", "svg", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater"]
 native-vsync = ["gpui/native-vsync"]
-api-26 = ["gpui/api-26"]
+api-26 = ["gpui/api-26", "ohos-avplayer-binding/api-26"]
 
 [dependencies]
 anyhow = "1"
@@ -66,10 +66,13 @@ toml = "1"
 json5 = "1.3"
 quick-xml = { version = "0.42", features = ["serialize"] }
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+percent-encoding = "2.3"
 nsh-base = { version = "0.11", default-features = false, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-core = "0.11"
 nsh-dev = { version = "0.11", features = ["server"] }
 nsh-testing = { version = "0.11", default-features = false, features = ["bundle"] }
+nsh-updater = "0.11"
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
@@ -79,6 +82,7 @@ openharmony-ability = "=1.0.0-beta.8"
 ohos-hilog-binding = { version = "0.2.6", features = ["log"] }
 nsh-core = { version = "0.11", features = ["animation", "loader"] }
 nsh-engine = { version = "0.11", default-features = false }
+nsh-package = { version = "0.11", optional = true }
 nsh-base = { version = "0.11", default-features = false }
 nsh-dev = { version = "0.11", features = ["client"], optional = true }
 nsh-testing = { version = "0.11", features = ["agent"], default-features = false, optional = true }
@@ -88,6 +92,8 @@ napi-derive-ohos = "1.2"
 openharmony-ability-plugin-window = { version = "1.0.0-beta.8", optional = true }
 raw-window-handle = "0.6"
 ohos-net-connection-binding = { version = "0.1.4", default-features = false }
+ohos-avplayer-binding = { version = "0.1.3", default-features = false, features = ["api-19"] }
+ohos-vibrator-binding = { version = "0.2.5", default-features = false, features = ["api-19"] }
 percent-encoding = "2.3"
 ureq = "~3.5.2"
 serde = { version = "1", features = ["derive"] }

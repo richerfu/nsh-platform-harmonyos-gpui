@@ -990,12 +990,50 @@ fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(
     (id, run)
 }
 
+thread_local! {
+    /// Active non-network (asset/file/data) image loads so the test agent can
+    /// let local decoded images settle before capturing a screenshot.
+    static PENDING_LOCAL_LOADS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Returns true while any local (`asset:/`, `file:`, `data:`) image decode
+/// is still in flight on the main thread's loader queue.
+#[cfg(feature = "dev")]
+pub(crate) fn has_pending_local_loads() -> bool {
+    PENDING_LOCAL_LOADS.with(Cell::get) > 0
+}
+
+fn is_local_uri(uri: &str) -> bool {
+    !uri.starts_with("http://") && !uri.starts_with("https://")
+}
+
+/// Decrements [`PENDING_LOCAL_LOADS`] at most once per tracked load.
+struct LocalLoadGuard(Rc<Cell<bool>>);
+
+impl LocalLoadGuard {
+    fn begin() -> Self {
+        PENDING_LOCAL_LOADS.with(|c| c.set(c.get() + 1));
+        Self(Rc::new(Cell::new(true)))
+    }
+
+    fn finish(&self) {
+        if self.0.replace(false) {
+            PENDING_LOCAL_LOADS.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+
+    fn share(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 /// A load running for a view: dropping it gives up (and cancels the load
 /// when nobody else waits for it).
 pub(crate) struct Load {
     ticket: Option<Ticket>,
     /// Its callback and progress listener.
     ids: (u64, u64),
+    local: Option<LocalLoadGuard>,
 }
 
 impl Load {
@@ -1012,6 +1050,9 @@ impl Drop for Load {
         if self.ticket.is_some() {
             WAITING.with_borrow_mut(|w| w.remove(&self.ids.0));
             PROGRESS.with_borrow_mut(|p| p.remove(&self.ids.1));
+            if let Some(guard) = self.local.take() {
+                guard.finish();
+            }
         }
     }
 }
@@ -1063,8 +1104,13 @@ fn fetch(
         done(Ok((picture(&decoded.value, key), lease)));
         return None;
     }
+    let local_guard = is_local_uri(&source.uri).then(LocalLoadGuard::begin);
+    let done_guard = local_guard.as_ref().map(LocalLoadGuard::share);
     let keyed = request.clone();
     let (id, done) = on_main(move |result: Result<(Pixels, Key, Lease), String>| {
+        if let Some(guard) = &done_guard {
+            guard.finish();
+        }
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result.map(|(pixels, key, lease)| (picture(&pixels, key), lease)));
     });
@@ -1080,6 +1126,7 @@ fn fetch(
     Some(Load {
         ticket: Some(ticket),
         ids: (id, listener),
+        local: local_guard,
     })
 }
 
@@ -2092,12 +2139,103 @@ fn draw_one(
     // clip (the view's own, or a rounded parent's) that the part shown
     // reaches.
     let (shown, corners) = cx.clip_rounded(boxed.intersect(&placed), Corners::default());
-    let data = texture.image().clone();
+    let data = if cx.has_poly_clip() {
+        mask_image_for_poly(cx, texture.image(), frame, placed)
+            .unwrap_or_else(|| texture.image().clone())
+    } else {
+        texture.image().clone()
+    };
+    let frame = if Arc::ptr_eq(&data, texture.image()) {
+        frame
+    } else {
+        0
+    };
     cx.paint(|window, _| {
         if let Err(e) = window.paint_image(shown, placed, corners, data, frame, false) {
             log::warn!("image: cannot paint: {e}");
         }
     });
+}
+
+/// Applies the active `PolyClip` mask stack to a straight-BGRA `RenderImage`
+/// frame, caching the masked sprite in the gradient/decoration atlas cache.
+fn mask_image_for_poly(
+    cx: &mut DrawCx<'_>,
+    image: &Arc<RenderImage>,
+    frame: usize,
+    placed: gpui::Bounds<gpui::Pixels>,
+) -> Option<Arc<RenderImage>> {
+    use std::hash::Hasher as _;
+
+    let bytes = image.as_bytes(frame)?;
+    let size = image.size(frame);
+    let (pw, ph) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
+    if pw == 0 || ph == 0 {
+        return None;
+    }
+    let poly_clips = cx.poly_clips().to_vec();
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write_u8(0x49); // tag: polygon-masked image
+    hasher.write_usize(Arc::as_ptr(image) as usize);
+    hasher.write_usize(frame);
+    hasher.write_u32(pw);
+    hasher.write_u32(ph);
+    crate::decor::gradient::hash_poly_clips(&mut hasher, placed, &poly_clips);
+    let key = hasher.finish();
+    let bytes = bytes.to_vec();
+    crate::decor::gradient::cached_image(cx, key, || {
+        let mut buf = bytes;
+        crate::decor::gradient::apply_poly_mask(&mut buf, (pw, ph), placed, &poly_clips);
+        let rgba = ::image::RgbaImage::from_raw(pw, ph, buf)?;
+        Some(RenderImage::new(vec![::image::Frame::new(rgba)]))
+    })
+}
+
+/// Active decoded image data passed to offscreen shader snapshots.
+pub(crate) struct SnapshotImage {
+    pub(crate) image: Arc<RenderImage>,
+    pub(crate) frame: usize,
+    pub(crate) rect: (f32, f32, f32, f32),
+    pub(crate) alpha: f32,
+}
+
+/// Returns the active decoded `RenderImage`, frame index, fitted view-space
+/// rectangle `(x, y, w, h)` and opacity for offscreen shader snapshots.
+pub(crate) fn snapshot_image(state: &ViewState) -> Option<SnapshotImage> {
+    let image = state.image.as_ref()?;
+    let (picture, frame, source, alpha) = if let Some(picture) = &image.image {
+        let frame = image
+            .playback
+            .as_ref()
+            .map_or(0, |p| p.timeline.frame)
+            .min(picture.texture.frames().saturating_sub(1));
+        let alpha = if image.fade.is_some() {
+            image.alpha
+        } else {
+            1.0
+        };
+        (picture, frame, image.source.as_ref(), alpha)
+    } else if let Some(placeholder) = &image.placeholder {
+        (placeholder, 0, image.options.placeholder.as_ref(), 1.0)
+    } else {
+        return None;
+    };
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    let fitted = fit(
+        image.mode,
+        image.options.position,
+        natural(picture.natural, source),
+        (w, h),
+    );
+    if fitted.2 <= 0.0 || fitted.3 <= 0.0 {
+        return None;
+    }
+    Some(SnapshotImage {
+        image: picture.texture.image().clone(),
+        frame,
+        rect: fitted,
+        alpha,
+    })
 }
 
 /// Draws an image view's picture.

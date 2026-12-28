@@ -68,8 +68,7 @@ use gpui::{
 pub(crate) use menus::choose_path as choose_menu_path;
 pub(crate) use menus::{LocalItem, popup_actions};
 
-/// Closes the open menu with nothing chosen (`nsh test --target harmonyos-gpui`).
-#[cfg(feature = "dev")]
+/// Closes the open menu with nothing chosen (system back or `nsh test`).
 pub(crate) fn close_menu(surface: &Surface) -> Result<(), String> {
     if surface.chrome.open.borrow().is_none() {
         return Err("no context menu is open".into());
@@ -77,11 +76,16 @@ pub(crate) fn close_menu(surface: &Surface) -> Result<(), String> {
     menus::close(surface);
     Ok(())
 }
+
+/// Whether a chrome popup or menu-bar menu is currently open on `surface`.
+pub(crate) fn menu_open(surface: &Surface) -> bool {
+    surface.chrome.open.borrow().is_some()
+}
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
     desktop::{
         CloseReason, DesktopCommand, Key, MenuBarMode, MenuItem, MenuLabels, MenuRole, Shortcut,
-        TitleBarStyle, WindowAttributes, WindowEvent, WindowMode,
+        TitleBarControls, TitleBarStyle, WindowAttributes, WindowEvent, WindowMode,
     },
     geometry::{Edges as Insets, Points},
 };
@@ -101,9 +105,12 @@ enum Platform {
     Mac,
     Windows,
     Linux,
+    HarmonyOs,
 }
 
-const PLATFORM: Platform = if cfg!(target_os = "macos") {
+const PLATFORM: Platform = if cfg!(target_env = "ohos") {
+    Platform::HarmonyOs
+} else if cfg!(target_os = "macos") {
     Platform::Mac
 } else if cfg!(windows) {
     Platform::Windows
@@ -208,6 +215,8 @@ pub(crate) struct Chrome {
     /// shows, as GPUI would show it to apply it ([`crate::open_app_window`]).
     pub(crate) opening_mode: Cell<Option<WindowMode>>,
     style: Cell<TitleBarStyle>,
+    /// Who draws the window controls (`titleBar.controls`).
+    controls: Cell<TitleBarControls>,
     /// The app's title bar's height (`titleBar.height`).
     height: Cell<Option<f32>>,
     /// Where the app puts the traffic lights (`titleBar.controlsOffset`).
@@ -255,8 +264,12 @@ pub(crate) struct Chrome {
     /// Where a press on a `windowDrag` view began (window coordinates),
     /// until the window moves or the button is released.
     drag: Cell<Option<(f32, f32)>>,
-    /// Whether the app wants to decide what to do with a user quit request.
-    intercept_quit: Cell<bool>,
+    /// Quit confirmation & explicit/tray main-window parking state machine.
+    quit_requests: crate::quit_request::QuitRequests,
+    /// Active OS-level `onPrepareToTerminateAsync` token waiting for decision.
+    pending_quit_token: Cell<u32>,
+    /// True while the main window is parked in the background (tray/explicit quit).
+    pub(crate) parked: Cell<bool>,
     /// Asked instead of quitting or closing, when set.
     pub(crate) on_close: RefCell<Option<CloseHandler>>,
 }
@@ -296,7 +309,7 @@ pub(crate) fn set_standalone(surface: &Surface, title: &str, window: AnyWindowHa
 pub fn titlebar_options(title: &str) -> gpui::TitlebarOptions {
     gpui::TitlebarOptions {
         title: Some(title.to_owned().into()),
-        appears_transparent: PLATFORM != Platform::Linux,
+        appears_transparent: !matches!(PLATFORM, Platform::Linux | Platform::HarmonyOs),
         traffic_light_position: (PLATFORM == Platform::Mac)
             .then(|| traffic_lights(MAC_TITLE_HEIGHT)),
     }
@@ -407,7 +420,29 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::Request(request) => crate::window::main_request(surface, request),
         // The main window is open already.
         DesktopCommand::OpenWindow(_) => {}
-        DesktopCommand::SetQuitOnRequest(quit) => c.intercept_quit.set(!quit),
+        DesktopCommand::SetQuitMode(mode) => c.quit_requests.set_mode(*mode),
+        DesktopCommand::SetQuitOnRequest(quit) => {
+            c.quit_requests.set_listening(!quit);
+            sync_quit_intercept(surface);
+        }
+        DesktopCommand::SetQuitRequestOptions(options) => {
+            c.quit_requests.set_options(*options);
+            sync_quit_intercept(surface);
+        }
+        DesktopCommand::CancelQuitRequest => {
+            if c.quit_requests.cancel() {
+                let token = c.pending_quit_token.replace(0);
+                if token != 0 {
+                    crate::bridge::send(serde_json::json!({
+                        "kind": "quit-reply",
+                        "target": 0,
+                        "window": 0,
+                        "quitApproved": false,
+                        "quitToken": token,
+                    }));
+                }
+            }
+        }
         DesktopCommand::Quit => quit(surface),
         DesktopCommand::PerformMenuRole(role) => choose(surface, 0, Some(*role)),
         // The backend for embedding: when the app restarts is the embedding
@@ -446,6 +481,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::SetTray(tray) => {
             use crate::services::menu_wire::{serialize_menu_items_with_icons, tray_title_text};
             use crate::services::tray_icon::build_tray_icon;
+            c.quit_requests.set_tray_active(tray.is_some());
             let settings = tray.as_ref().map(|tray| {
                 let assets = crate::image::AssetReader::new(
                     surface.asset_base.borrow().clone(),
@@ -474,6 +510,123 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     }
 }
 
+fn sync_quit_intercept(surface: &Surface) {
+    let intercept = surface.chrome.on_close.borrow().is_none()
+        && surface
+            .chrome
+            .quit_requests
+            .intercepts_system_quit(surface.chrome.standalone.get());
+    if !intercept {
+        let token = surface.chrome.pending_quit_token.replace(0);
+        if token != 0 {
+            crate::bridge::send(serde_json::json!({
+                "kind": "quit-reply",
+                "target": 0,
+                "window": 0,
+                "quitApproved": true,
+                "quitToken": token,
+            }));
+        }
+    }
+    crate::bridge::send(serde_json::json!({
+        "kind": "quit-intercept",
+        "target": 0,
+        "window": 0,
+        "interceptQuit": intercept,
+    }));
+}
+
+/// Resets quit confirmation and parking state when the surface's app stops.
+pub(crate) fn stopped(surface: &Surface) {
+    surface.chrome.quit_requests.stopped();
+    let token = surface.chrome.pending_quit_token.replace(0);
+    if token != 0 {
+        crate::bridge::send(serde_json::json!({
+            "kind": "quit-reply",
+            "target": 0,
+            "window": 0,
+            "quitApproved": true,
+            "quitToken": token,
+        }));
+    }
+    crate::bridge::send(serde_json::json!({
+        "kind": "quit-intercept",
+        "target": 0,
+        "window": 0,
+        "interceptQuit": false,
+    }));
+}
+
+/// True when any live surface has its main window parked (tray / explicit quit).
+pub(crate) fn is_any_parked() -> bool {
+    Surface::all_live()
+        .into_iter()
+        .any(|s| s.chrome.parked.get())
+}
+
+/// Parks the main window in background instead of quitting when `QuitMode::Explicit`
+/// or an active tray icon keeps the app alive.
+pub(crate) fn park_main(surface: &Surface) {
+    surface.chrome.parked.set(true);
+    crate::window::park_main();
+}
+
+/// Restores parked/minimized main windows and emits `WindowEvent::Reopen`.
+pub(crate) fn reopen_all() {
+    crate::window::restore_main();
+    for surface in Surface::all_live() {
+        surface.chrome.parked.set(false);
+        surface.event(
+            ROOT_ID,
+            EventKind::Window,
+            EventPayload::Window(Box::new(WindowEvent::Reopen)),
+        );
+        surface.invalidate();
+    }
+}
+
+/// Handles a HarmonyOS `onPrepareToTerminateAsync` system quit query.
+pub(crate) fn system_quit_request(token: u32) {
+    for surface in Surface::all_live().into_iter().rev() {
+        if !surface.chrome.standalone.get() || surface.chrome.on_close.borrow().is_some() {
+            continue;
+        }
+        let (intercepted, emit) = surface.chrome.quit_requests.ask(true, true);
+        if intercepted {
+            surface.chrome.pending_quit_token.set(token);
+            if emit {
+                surface.event(
+                    ROOT_ID,
+                    EventKind::Window,
+                    EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
+                );
+                surface.invalidate();
+            }
+            return;
+        }
+    }
+    crate::bridge::send(serde_json::json!({
+        "kind": "quit-reply",
+        "target": 0,
+        "window": 0,
+        "quitApproved": true,
+        "quitToken": token,
+    }));
+}
+
+/// Clears pending system-quit state when ArkTS hits its <10s OS termination deadline.
+pub(crate) fn system_quit_timeout(token: u32) {
+    if token == 0 {
+        return;
+    }
+    for surface in Surface::all_live() {
+        if surface.chrome.pending_quit_token.get() == token {
+            surface.chrome.pending_quit_token.set(0);
+            surface.chrome.quit_requests.cancel();
+        }
+    }
+}
+
 /// The app changed the main window's attributes (`currentWindow().set()`):
 /// the title and the title bar are the chrome's, the rest the window's.
 fn set_attributes(surface: &Rc<Surface>, attributes: &WindowAttributes) {
@@ -486,8 +639,9 @@ fn set_attributes(surface: &Rc<Surface>, attributes: &WindowAttributes) {
     if let Some(bar) = &attributes.title_bar {
         let height = bar.height.map(|h| h.0);
         let offset = bar.controls_offset.map(|p| (p.x.0, p.y.0));
-        let changed =
-            c.height.replace(height) != height || c.controls_offset.replace(offset) != offset;
+        let changed = c.height.replace(height) != height
+            || c.controls_offset.replace(offset) != offset
+            || c.controls.replace(bar.controls) != bar.controls;
         if c.style.replace(bar.style) != bar.style || changed {
             menus::close(surface);
             push(surface, Op::TitleBar);
@@ -522,6 +676,11 @@ impl Chrome {
     /// The GPUI window, when the surface fills one of its own.
     pub(crate) fn window(&self) -> Option<AnyWindowHandle> {
         self.standalone.get().then(|| self.window.get()).flatten()
+    }
+
+    /// True when closing the main window should hide/park it instead of quitting.
+    pub(crate) fn should_park_on_close(&self) -> bool {
+        self.quit_requests.should_park_on_main_close()
     }
 }
 
@@ -697,7 +856,7 @@ fn reserved(platform: Platform, pressed: &Shortcut) -> Option<Reserved> {
                 None
             }
         }
-        Platform::Windows | Platform::Linux => {
+        Platform::Windows | Platform::Linux | Platform::HarmonyOs => {
             if *pressed
                 == (Shortcut {
                     ctrl: true,
@@ -757,13 +916,14 @@ pub(crate) fn window_key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// ([`MenuAction::fires_while_editing`](nsh_core::desktop::MenuAction::fires_while_editing)).
 pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let c = &surface.chrome;
-    if !c.standalone.get() {
+    if !c.standalone.get() || event.modifiers.alt_graph {
         return false;
     }
     let Some(pressed) = pressed(event) else {
         return false;
     };
-    let editing = crate::text_input::focused(surface).is_some();
+    let editing =
+        crate::text_input::focused(surface).is_some() || crate::key_focus::wants_text(surface);
     let found = {
         let menu = c.menu.borrow();
         menu.as_deref().and_then(|items| {
@@ -813,19 +973,39 @@ pub(crate) fn ask_to_close(
 /// The menu or a shortcut requested quit. An embedding host's handler
 /// keeps precedence over the app's listener.
 fn request_quit(surface: &Rc<Surface>) {
-    if surface.chrome.on_close.borrow().is_none() && surface.chrome.intercept_quit.get() {
-        surface.event(
-            ROOT_ID,
-            EventKind::Window,
-            EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
-        );
-    } else {
-        quit(surface);
+    if surface.chrome.on_close.borrow().is_none() {
+        let (intercepted, emit) = surface
+            .chrome
+            .quit_requests
+            .ask(surface.chrome.standalone.get(), false);
+        if intercepted {
+            if emit {
+                surface.event(
+                    ROOT_ID,
+                    EventKind::Window,
+                    EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
+                );
+            }
+            return;
+        }
     }
+    quit(surface);
 }
 
 /// An accepted quit must not wait for the hosting window to draw.
 fn quit(surface: &Rc<Surface>) {
+    surface.chrome.quit_requests.approve();
+    surface.chrome.parked.set(false);
+    let token = surface.chrome.pending_quit_token.replace(0);
+    if token != 0 {
+        crate::bridge::send(serde_json::json!({
+            "kind": "quit-reply",
+            "target": 0,
+            "window": 0,
+            "quitApproved": true,
+            "quitToken": token,
+        }));
+    }
     let handler = surface.chrome.on_close.borrow().clone();
     let window = surface.chrome.window();
     crate::rt::on_app(move |cx| {
@@ -850,7 +1030,17 @@ fn apply_ops(surface: &Surface, window: &mut Window, cx: &mut App) {
             Op::Title(title) => window.set_window_title(&title),
             Op::TitleBar => {
                 let hide = hidden(surface);
-                if PLATFORM == Platform::Linux {
+                let merged = surface.chrome.attributes.borrow().clone();
+                let frameless = merged.frame == Some(nsh_core::desktop::WindowFrameStyle::None);
+                if PLATFORM == Platform::HarmonyOs {
+                    crate::window::apply_main_title_bar(
+                        window,
+                        &merged,
+                        surface.chrome.style.get(),
+                        frameless,
+                        surface.chrome.height.get(),
+                    );
+                } else if PLATFORM == Platform::Linux {
                     window.request_decorations(if hide {
                         gpui::WindowDecorations::Client
                     } else {
@@ -881,7 +1071,11 @@ fn apply_ops(surface: &Surface, window: &mut Window, cx: &mut App) {
             // server-side decorations: there the compositor decides.)
             Op::Close(_) => {
                 if !ask_to_close(surface, CloseRequest::Close, window, cx) {
-                    window.remove_window();
+                    if surface.chrome.should_park_on_close() {
+                        park_main(surface);
+                    } else {
+                        window.remove_window();
+                    }
                 }
             }
             Op::Hide => cx.hide(),
@@ -932,52 +1126,97 @@ fn title_bar_area(
     platform: Platform,
     shown: bool,
     client_decorated: bool,
+    app_controls: bool,
     height: Option<f32>,
+    native_insets: Option<Insets<Points>>,
 ) -> Insets<Points> {
     if !shown {
         return Insets::default();
     }
     match platform {
+        Platform::HarmonyOs => {
+            if app_controls {
+                let top = height
+                    .or_else(|| native_insets.map(|i| i.top.0))
+                    .unwrap_or(37.0);
+                return Insets {
+                    top: Points(top),
+                    ..Insets::default()
+                };
+            }
+            if let Some(mut insets) = native_insets {
+                if let Some(h) = height {
+                    insets.top = Points(insets.top.0.max(h));
+                }
+                insets
+            } else if client_decorated {
+                Insets {
+                    top: Points(height.unwrap_or(LINUX_HEADER_HEIGHT)),
+                    right: Points(
+                        3.0 * LINUX_BUTTON + 2.0 * LINUX_BUTTON_GAP + LINUX_BUTTON_MARGIN,
+                    ),
+                    ..Insets::default()
+                }
+            } else {
+                Insets {
+                    top: Points(height.unwrap_or(37.0)),
+                    right: Points(136.0),
+                    ..Insets::default()
+                }
+            }
+        }
         Platform::Mac => Insets {
             top: Points(height.unwrap_or(MAC_TITLE_HEIGHT)),
-            left: Points(TRAFFIC_LIGHTS_X + TRAFFIC_LIGHTS_SIZE.1 + 8.0),
+            left: Points(if app_controls {
+                0.0
+            } else {
+                TRAFFIC_LIGHTS_X + TRAFFIC_LIGHTS_SIZE.1 + 8.0
+            }),
             ..Insets::default()
         },
         Platform::Windows => Insets {
             top: Points(height.unwrap_or(WINDOWS_CAPTION_HEIGHT)),
-            right: Points(3.0 * CAPTION_BUTTON_WIDTH),
+            right: Points(if app_controls {
+                0.0
+            } else {
+                3.0 * CAPTION_BUTTON_WIDTH
+            }),
             ..Insets::default()
         },
         Platform::Linux if client_decorated => Insets {
             top: Points(height.unwrap_or(LINUX_HEADER_HEIGHT)),
-            right: Points(3.0 * LINUX_BUTTON + 2.0 * LINUX_BUTTON_GAP + LINUX_BUTTON_MARGIN),
+            right: Points(if app_controls {
+                0.0
+            } else {
+                3.0 * LINUX_BUTTON + 2.0 * LINUX_BUTTON_GAP + LINUX_BUTTON_MARGIN
+            }),
             ..Insets::default()
         },
         Platform::Linux => Insets::default(),
     }
 }
 
-/// The title bar's area a window of the app's own reports, as the main
-/// window's: its hidden bar's height and the width its window controls
-/// take (the traffic lights where the app put them on macOS; the drawn
-/// controls on Windows and, with client-side decorations, Linux). All 0
-/// while the system shows its title bar, without a frame, and in full
-/// screen.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn own_title_bar_area(
     hidden: bool,
     frameless: bool,
     full_screen: bool,
     client_decorated: bool,
+    app_controls: bool,
     height: Option<f32>,
     controls_offset: Option<(f32, f32)>,
+    native_insets: Option<Insets<Points>>,
 ) -> Insets<Points> {
     let mut area = title_bar_area(
         PLATFORM,
         hidden && !frameless && !full_screen,
         client_decorated,
+        app_controls,
         height,
+        native_insets,
     );
     if PLATFORM == Platform::Mac
+        && !app_controls
         && let Some((x, _)) = controls_offset
         && area.top.0 > 0.0
     {
@@ -986,27 +1225,103 @@ pub(crate) fn own_title_bar_area(
     area
 }
 
-/// What a window of the app's own with a hidden title bar draws over its
-/// content, as the main window does: the window controls (Windows; Linux
-/// with client-side decorations) and, on Linux, the edges that resize it.
+/// Resize edges for client-decorated child windows.
+pub(crate) fn own_resize_edges() -> Vec<AnyElement> {
+    resize_edges()
+}
+
+/// Client-side title bar row for HarmonyOS child subwindows that have no native
+/// SceneBoard window decorations (`window_id != Some(0)`).
+pub(crate) fn own_title_row(
+    surface: &Rc<Surface>,
+    root: nsh_core::NodeId,
+    title: &str,
+    window: &Window,
+    cx: &gpui::App,
+) -> AnyElement {
+    let theme = Theme::for_surface(surface, crate::system::dark(surface));
+    let active = crate::window::is_active(window, cx);
+    let color = if active {
+        theme.title_text
+    } else {
+        theme.disabled
+    };
+    let s = surface.clone();
+    div()
+        .id(("nsh-own-title-row", root))
+        .w_full()
+        .h(px(37.0))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .bg(theme.bar)
+        .border_b_1()
+        .border_color(theme.bar_border)
+        .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+            if e.click_count >= 2 {
+                s.chrome.drag.set(None);
+                title_double_click(window);
+            } else if crate::window::movable(&s, Some(root)) {
+                window.start_window_move();
+            }
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .flex_1()
+                .pl(px(12.0))
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(color)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(title.to_owned()),
+        )
+        .child(controls(
+            surface,
+            Some(root),
+            window.is_maximized(),
+            active,
+            37.0,
+            &theme,
+        ))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn own_window_parts(
     surface: &Rc<Surface>,
     root: nsh_core::NodeId,
     height: Option<f32>,
     resizable: bool,
+    app_controls: bool,
     window: &Window,
     cx: &gpui::App,
 ) -> Vec<AnyElement> {
-    let client = PLATFORM == Platform::Linux
-        && matches!(
-            window.window_decorations(),
-            gpui::Decorations::Client { .. }
-        );
-    if window.is_fullscreen() || !(PLATFORM == Platform::Windows || client) {
+    if window.is_fullscreen() || app_controls {
         return Vec::new();
     }
-    let theme = Theme::new(crate::system::dark(surface));
-    let height = title_bar_area(PLATFORM, true, client, height).top.0;
+    // On HarmonyOS 2in1 PC, the main Ability window (window_id == 0) and any
+    // window reporting real SceneBoard title-bar insets keep native caption
+    // buttons; child subwindows without native decorations draw client-side
+    // GPUI window controls.
+    let ohos_child_client = PLATFORM == Platform::HarmonyOs
+        && crate::window::native_window_id(window) != Some(0)
+        && crate::window::native_title_bar_insets(window).is_none();
+    let client = ohos_child_client
+        || (PLATFORM == Platform::Linux
+            && matches!(
+                window.window_decorations(),
+                gpui::Decorations::Client { .. }
+            ));
+    if !(PLATFORM == Platform::Windows || client) {
+        return Vec::new();
+    }
+    let theme = Theme::for_surface(surface, crate::system::dark(surface));
+    let height = title_bar_area(PLATFORM, true, client, false, height, None)
+        .top
+        .0;
     let mut parts = vec![
         div()
             .absolute()
@@ -1041,11 +1356,22 @@ fn observe(surface: &Rc<Surface>, window: &Window, cx: &App) {
         window.window_decorations(),
         gpui::Decorations::Client { .. }
     ));
+    let (frameless, app_controls) = {
+        let a = c.attributes.borrow();
+        (
+            a.frame == Some(nsh_core::desktop::WindowFrameStyle::None),
+            a.title_bar
+                .as_ref()
+                .is_some_and(|b| b.controls == TitleBarControls::App),
+        )
+    };
     let area = title_bar_area(
         PLATFORM,
-        c.standalone.get() && hidden(surface) && !full_screen,
+        c.standalone.get() && hidden(surface) && !frameless && !full_screen,
         c.client_decorated.get(),
+        app_controls,
         c.height.get(),
+        crate::window::native_title_bar_insets(window),
     );
     let mut env = surface.environment.get();
     if env.title_bar != area {
@@ -1069,7 +1395,7 @@ pub(crate) fn render(
     let c = &surface.chrome;
     let standalone = c.standalone.get();
     refresh_native_menu(surface, cx);
-    let theme = Theme::new(crate::system::dark(surface));
+    let theme = Theme::for_surface(surface, crate::system::dark(surface));
     let shows_bars = standalone && !c.full_screen.get();
     let hide = hidden(surface);
     let mut root = div()
@@ -1078,7 +1404,7 @@ pub(crate) fn render(
         .flex_col()
         .relative()
         .font_family(crate::text::ui_family().to_string());
-    if shows_bars && !hide && PLATFORM != Platform::Linux {
+    if shows_bars && !hide && !matches!(PLATFORM, Platform::Linux | Platform::HarmonyOs) {
         root = root.child(title_row(surface, &theme));
     }
     if bar_shown(surface) {
@@ -1096,8 +1422,9 @@ pub(crate) fn render(
         .child(content)
         .child(drag_area(surface, None));
     let client = PLATFORM == Platform::Linux && c.client_decorated.get();
-    if shows_bars && hide && (PLATFORM == Platform::Windows || client) {
-        let height = title_bar_area(PLATFORM, true, client, c.height.get()).top;
+    let app_controls = c.controls.get() == TitleBarControls::App;
+    if shows_bars && hide && !app_controls && (PLATFORM == Platform::Windows || client) {
+        let height = title_bar_area(PLATFORM, true, client, false, c.height.get(), None).top;
         body = body.child(div().absolute().top_0().right_0().child(controls(
             surface,
             None,
@@ -1337,6 +1664,20 @@ enum Control {
 /// The window controls drawn over a hidden title bar (Windows; Linux with
 /// client-side decorations): the main window's (`root` `None`, its state
 /// the chrome's) or those of a window of the app's own.
+fn window_button_flags(surface: &Surface, root: Option<nsh_core::NodeId>) -> (bool, bool, bool) {
+    match root {
+        Some(id) => crate::window::button_flags(surface, id),
+        None => {
+            let a = surface.chrome.attributes.borrow();
+            (
+                a.minimizable.unwrap_or(true),
+                a.maximizable.unwrap_or(true),
+                a.closable.unwrap_or(true),
+            )
+        }
+    }
+}
+
 fn controls(
     surface: &Rc<Surface>,
     root: Option<nsh_core::NodeId>,
@@ -1345,19 +1686,27 @@ fn controls(
     height: f32,
     theme: &Theme,
 ) -> impl IntoElement {
+    let (minimizable, maximizable, closable) = window_button_flags(surface, root);
     let mut row = div()
         .flex()
         .flex_row()
         .items_center()
         .h(px(height))
         .occlude();
-    if PLATFORM == Platform::Linux {
+    if matches!(PLATFORM, Platform::Linux | Platform::HarmonyOs) {
         row = row.gap(px(LINUX_BUTTON_GAP)).pr(px(LINUX_BUTTON_MARGIN));
     }
-    for (i, control) in [Control::Minimize, Control::Maximize, Control::Close]
-        .into_iter()
-        .enumerate()
+    for (i, (control, enabled)) in [
+        (Control::Minimize, minimizable),
+        (Control::Maximize, maximizable),
+        (Control::Close, closable),
+    ]
+    .into_iter()
+    .enumerate()
     {
+        if !enabled {
+            continue;
+        }
         row = row.child(control_button(
             surface, root, control, i, height, maximized, active, theme,
         ));
@@ -1819,6 +2168,36 @@ pub(crate) struct Theme {
 }
 
 impl Theme {
+    fn for_surface(surface: &Surface, dark: bool) -> Theme {
+        let mut theme = Theme::new(dark);
+        if let Some(tokens) = surface.theme_tokens.borrow().as_deref()
+            && let Some(resolved) = crate::dialog_policy::resolve_dialog_theme(Some(tokens), dark)
+        {
+            if let Some(c) = resolved.surface {
+                theme.panel = gpui::rgba(c.0);
+            }
+            if let Some(c) = resolved.border {
+                theme.border = gpui::rgba(c.0);
+                theme.separator = gpui::rgba(c.0);
+                theme.bar_border = gpui::rgba(c.0);
+            }
+            if let Some(c) = resolved.title {
+                theme.text = gpui::rgba(c.0);
+                theme.title_text = gpui::rgba(c.0);
+            }
+            if let Some(c) = resolved.message {
+                theme.secondary = gpui::rgba(c.0);
+            }
+            if let Some(c) = resolved.hover {
+                theme.highlight = gpui::rgba(c.0);
+            }
+            if let Some(c) = resolved.footer {
+                theme.bar = gpui::rgba(c.0);
+            }
+        }
+        theme
+    }
+
     fn new(dark: bool) -> Theme {
         use gpui::rgba;
         if dark {

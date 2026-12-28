@@ -527,6 +527,12 @@ impl AppView {
         *self.surface.chrome.on_close.borrow_mut() = Some(Rc::new(f));
     }
 
+    /// Delivers a deep link or universal link URL to the app
+    /// (`EventKind::UrlScheme`), queueing it if the engine has not started yet.
+    pub fn open_url(&self, url: &str) {
+        self.surface.open_url(url);
+    }
+
     /// Stops the app.
     pub fn stop(&self) {
         self.surface.stop();
@@ -813,9 +819,9 @@ impl Focusable for AppView {
     }
 }
 
-/// The window's input handler while a field of the surface has the focus
-/// (registered by the surface's element): text and input methods go to
-/// that field ([`crate::text_input::ime`]).
+/// The window's input handler while a field or custom `onTextInput` view of
+/// the surface has the focus (registered by the surface's element): text and
+/// input methods go to [`crate::text_input::ime`] or [`crate::key_focus::ime`].
 impl gpui::EntityInputHandler for AppView {
     fn text_for_range(
         &mut self,
@@ -824,7 +830,13 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        crate::text_input::ime::text_for_range(&self.surface, range, adjusted)
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::text_for_range(&self.surface, range, adjusted)
+        } else if crate::text_input::focused(&self.surface).is_some() {
+            crate::text_input::ime::text_for_range(&self.surface, range, adjusted)
+        } else {
+            crate::key_focus::ime::text_for_range(&self.surface, range, adjusted)
+        }
     }
 
     fn selected_text_range(
@@ -833,7 +845,13 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<gpui::UTF16Selection> {
-        crate::text_input::ime::selected_text_range(&self.surface)
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::selected_text_range(&self.surface)
+        } else if crate::text_input::focused(&self.surface).is_some() {
+            crate::text_input::ime::selected_text_range(&self.surface)
+        } else {
+            crate::key_focus::ime::selected_text_range(&self.surface)
+        }
     }
 
     fn marked_text_range(
@@ -841,11 +859,23 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
-        crate::text_input::ime::marked_text_range(&self.surface)
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::marked_text_range(&self.surface)
+        } else if crate::text_input::focused(&self.surface).is_some() {
+            crate::text_input::ime::marked_text_range(&self.surface)
+        } else {
+            crate::key_focus::ime::marked_text_range(&self.surface)
+        }
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        crate::text_input::ime::unmark_text(&self.surface);
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::unmark_text(&self.surface);
+        } else if crate::text_input::focused(&self.surface).is_some() {
+            crate::text_input::ime::unmark_text(&self.surface);
+        } else {
+            crate::key_focus::ime::unmark_text(&self.surface);
+        }
         crate::rt::flush(cx);
     }
 
@@ -856,7 +886,13 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::text_input::ime::replace_text_in_range(&self.surface, range, text);
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::replace_text_in_range(&self.surface, range, text);
+        } else if crate::text_input::focused(&self.surface).is_some() {
+            crate::text_input::ime::replace_text_in_range(&self.surface, range, text);
+        } else {
+            crate::key_focus::ime::replace_text_in_range(&self.surface, range, text);
+        }
         crate::rt::flush(cx);
     }
 
@@ -868,12 +904,28 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::text_input::ime::replace_and_mark_text_in_range(
-            &self.surface,
-            range,
-            text,
-            selected,
-        );
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::replace_and_mark_text_in_range(
+                &self.surface,
+                range,
+                text,
+                selected,
+            );
+        } else if crate::text_input::focused(&self.surface).is_some() {
+            crate::text_input::ime::replace_and_mark_text_in_range(
+                &self.surface,
+                range,
+                text,
+                selected,
+            );
+        } else {
+            crate::key_focus::ime::replace_and_mark_text_in_range(
+                &self.surface,
+                range,
+                text,
+                selected,
+            );
+        }
         crate::rt::flush(cx);
     }
 
@@ -884,7 +936,13 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<gpui::Bounds<gpui::Pixels>> {
-        crate::text_input::ime::bounds_for_range(&self.surface, range)
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::bounds_for_range(&self.surface, range)
+        } else if crate::text_input::focused(&self.surface).is_some() {
+            crate::text_input::ime::bounds_for_range(&self.surface, range)
+        } else {
+            crate::key_focus::ime::bounds_for_range(&self.surface, range)
+        }
     }
 
     fn character_index_for_point(
@@ -893,7 +951,11 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        crate::text_input::ime::character_index_for_point(&self.surface, point)
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::character_index_for_point(&self.surface, point)
+        } else {
+            crate::text_input::ime::character_index_for_point(&self.surface, point)
+        }
     }
 
     fn set_selected_text_range(
@@ -902,7 +964,11 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::text_input::ime::set_selected_text_range(&self.surface, range);
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::set_selected_text_range(&self.surface, range);
+        } else {
+            crate::text_input::ime::set_selected_text_range(&self.surface, range);
+        }
         crate::rt::flush(cx);
     }
 
@@ -911,7 +977,13 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        crate::text_input::ime::text_length_utf16(&self.surface)
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::text_length_utf16(&self.surface)
+        } else if crate::text_input::focused(&self.surface).is_some() {
+            crate::text_input::ime::text_length_utf16(&self.surface)
+        } else {
+            crate::key_focus::ime::text_length_utf16(&self.surface)
+        }
     }
 
     fn text_input_configuration(
@@ -919,7 +991,11 @@ impl gpui::EntityInputHandler for AppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> gpui::TextInputConfiguration {
-        crate::text_input::ime::configuration(&self.surface)
+        if crate::system::dialog_ime::active(&self.surface) {
+            crate::system::dialog_ime::configuration()
+        } else {
+            crate::text_input::ime::configuration(&self.surface)
+        }
     }
 }
 
@@ -1049,15 +1125,20 @@ fn initial_environment() -> Environment {
         },
         idiom,
         file_requests: true,
+        audio: true,
+        notifications: true,
+        app_settings: idiom != Idiom::Desktop,
+        network: crate::services::network_monitor::current_network(),
         // Replayed with tiny-skia, as canvas views are.
         canvas_render: true,
         web_views: web,
         web_input: web,
         web_evaluate: web,
+        webview_requests: web,
         // wgpu, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,
-        // GPUI hands the app no links of its schemes.
-        scheme_links: Some(false),
+        // `application.on_open_urls` delivers scheme and universal links.
+        scheme_links: None,
         ..Environment::default()
     }
 }
@@ -1199,6 +1280,21 @@ fn engine_config(options: &AppOptions, app: App) -> EngineConfig {
     } else {
         app
     };
+    let support_dir = options
+        .ability
+        .as_ref()
+        .and_then(|a| a.base_path())
+        .map(PathBuf::from)
+        .map(|p| p.join("nsh"));
+    let app = match app {
+        App::Js(mut bundle) => {
+            if bundle.system_paths.home_dir.is_none() {
+                bundle.system_paths.home_dir = support_dir.clone();
+            }
+            App::Js(bundle)
+        }
+        other => other,
+    };
     EngineConfig {
         app,
         viewport: nsh_core::Size::default(),
@@ -1218,12 +1314,7 @@ fn engine_config(options: &AppOptions, app: App) -> EngineConfig {
         limits: options.limits,
         ui_sets: ui_sets(),
         runtime: None,
-        support_dir: options
-            .ability
-            .as_ref()
-            .and_then(|a| a.base_path())
-            .map(PathBuf::from)
-            .map(|p| p.join("nsh")),
+        support_dir,
         data_dir: options.data_dir.clone(),
         cache: options.cache.clone(),
         storage: options.storage.clone(),

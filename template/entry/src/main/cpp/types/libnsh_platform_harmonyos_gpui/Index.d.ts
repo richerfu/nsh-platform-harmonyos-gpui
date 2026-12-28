@@ -3,4 +3,5 @@ export function gpuiAllow(session: number, target: number, kind: string, value: 
 export function gpuiConnect(dispatch: (arg: string) => void, speech: boolean, web: boolean): number;
 export function gpuiDisconnect(session: number): void;
 export function gpuiEvent(session: number, target: number, phase: string, payload: string): void;
+export function gpuiPicked(session: number, target: number, fds: Array<number>, meta: string): void;
 export function gpuiWindows(session: number, ids: Array<number>): void;

@@ -687,17 +687,23 @@ fn xalign(config: &InputConfig) -> f32 {
 /// What waits for the next field.
 enum Held {
     Text(String),
+    Preview {
+        range: Option<Range<usize>>,
+        text: String,
+        selected: Option<Range<usize>>,
+    },
     /// A key, with the key as the source reported it (when the focus
     /// hears raw keys).
     Key(KeyEvent, Option<crate::keys::RawKey>),
 }
 
-/// A surface's focused field, and whether the surface has the window's
-/// focus.
+/// A surface's focused field, and per-window-root focus state.
 #[derive(Default)]
 struct Focus {
     view: Option<NshView>,
-    inactive: bool,
+    /// Per window root (`None` = main window, `Some(id)` = child `<Window>`):
+    /// whether that window currently has GPUI focus. Missing entries default to `true`.
+    window_active: FxHashMap<Option<NodeId>, bool>,
     /// Text typed after an action that can move focus, and the editing
     /// keys typed after that text. The field that has the keyboard when
     /// the engine catches up takes them, in order.
@@ -802,8 +808,18 @@ pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     None
 }
 
-fn window_active(surface: &Surface) -> bool {
-    FOCUS.with(|f| f.borrow().get(&surface.key()).is_none_or(|f| !f.inactive))
+fn window_root_of(surface: &Surface, view: &NshView) -> Option<NodeId> {
+    let id = crate::window::root_of(surface, view);
+    (id != nsh_core::ROOT_ID).then_some(id)
+}
+
+fn is_window_active(surface: &Surface, root: Option<NodeId>) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .and_then(|f| f.window_active.get(&root).copied())
+            .unwrap_or(true)
+    })
 }
 
 /// How long text waits for a field after the action that armed it, in
@@ -830,9 +846,9 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
         if view.is_some() {
             arm(surface);
         }
-    } else if view.is_some() {
+    } else if let Some(view) = view {
         // The host can own the window's focus while this field keeps the surface's.
-        surface.window_focus_requested.set(true);
+        surface.request_window_focus(window_root_of(surface, view));
         surface.invalidate();
     }
     set_changing(surface, false);
@@ -881,9 +897,10 @@ fn move_focus(surface: &Rc<Surface>, view: Option<&NshView>, old: Option<&NshVie
     {
         crate::key_focus::clear(surface);
         FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().view = Some(view.clone()));
-        surface.window_focus_requested.set(true);
+        let root = window_root_of(surface, view);
+        surface.request_window_focus(root);
         input.focused.set(true);
-        input.active.set(window_active(surface));
+        input.active.set(is_window_active(surface, root));
         input.wake_caret();
         input.reveal();
         crate::input::set_state(surface, view, state::FOCUSED, true);
@@ -1040,14 +1057,7 @@ fn armed(surface: &Surface) -> bool {
     })
 }
 
-/// Queues `text` while the queue is armed and the engine has not handled
-/// the key that armed it, or while focus is moving. False when the
-/// character goes to the focused field, or nowhere.
-fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
-    let plain: String = text.chars().filter(|c| !c.is_control()).collect();
-    if plain.is_empty() {
-        return false;
-    }
+fn unsettled(surface: &Surface) -> bool {
     let waiting = armed(surface);
     if wants_text(surface) && !waiting {
         return false;
@@ -1066,7 +1076,18 @@ fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
             return false;
         }
     }
-    if !waiting {
+    waiting
+}
+
+/// Queues `text` while the queue is armed and the engine has not handled
+/// the key that armed it, or while focus is moving. False when the
+/// character goes to the focused field, or nowhere.
+fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
+    let plain: String = text.chars().filter(|c| !c.is_control()).collect();
+    if plain.is_empty() {
+        return false;
+    }
+    if !unsettled(surface) {
         return false;
     }
     FOCUS.with(|f| {
@@ -1075,6 +1096,42 @@ fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
         match pending.back_mut() {
             Some(Held::Text(text)) => text.push_str(&plain),
             _ => pending.push_back(Held::Text(plain)),
+        }
+    });
+    true
+}
+
+/// Queues an IME preview while the focus transition is unsettled, coalescing
+/// consecutive previews into the latest preview instead of concatenating them
+/// into committed text.
+fn queue_if_unsettled_preview(
+    surface: &Surface,
+    range: Option<Range<usize>>,
+    text: &str,
+    selected: Option<Range<usize>>,
+) -> bool {
+    if !unsettled(surface) {
+        return false;
+    }
+    FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let pending = &mut map.entry(surface.key()).or_default().pending;
+        match pending.back_mut() {
+            Some(Held::Preview {
+                range: r,
+                text: t,
+                selected: s,
+            }) => {
+                *r = range;
+                t.clear();
+                t.push_str(text);
+                *s = selected;
+            }
+            _ => pending.push_back(Held::Preview {
+                range,
+                text: text.to_owned(),
+                selected,
+            }),
         }
     });
     true
@@ -1103,9 +1160,10 @@ fn flush_pending(surface: &Rc<Surface>) {
         };
         match next {
             Held::Text(text) => {
-                let Some((view, input)) =
-                    ime::field(surface).filter(|(_, input)| input.config.borrow().editable)
-                else {
+                if ime::field(surface)
+                    .filter(|(_, input)| input.config.borrow().editable)
+                    .is_none()
+                {
                     if armed(surface) {
                         FOCUS.with(|f| {
                             let mut map = f.borrow_mut();
@@ -1114,8 +1172,32 @@ fn flush_pending(surface: &Rc<Surface>) {
                         });
                     }
                     return;
-                };
-                insert(surface, &view, &input, &text, true);
+                }
+                ime::apply_replace_text_in_range(surface, None, &text);
+            }
+            Held::Preview {
+                range,
+                text,
+                selected,
+            } => {
+                if ime::field(surface)
+                    .filter(|(_, input)| input.config.borrow().editable)
+                    .is_none()
+                {
+                    if armed(surface) {
+                        FOCUS.with(|f| {
+                            let mut map = f.borrow_mut();
+                            let focus = map.entry(surface.key()).or_default();
+                            focus.pending.push_front(Held::Preview {
+                                range,
+                                text,
+                                selected,
+                            });
+                        });
+                    }
+                    return;
+                }
+                ime::apply_replace_and_mark_text_in_range(surface, range, &text, selected);
             }
             Held::Key(event, raw) => {
                 crate::input::key_now_raw(surface, event, raw);
@@ -1128,27 +1210,35 @@ fn flush_pending(surface: &Rc<Surface>) {
     }
 }
 
-/// The surface's focus in its window (the window is active and the
-/// surface's view has GPUI's focus): the focused field keeps the focus
-/// when it goes (an app in the background keeps its field), without a
-/// caret. Called on every frame; only changes act (true: the field drawn
-/// in this frame shows its caret wrong, draw another).
-pub(crate) fn window_focus(surface: &Rc<Surface>, has_focus: bool) -> bool {
+/// The focus of window `root` (`None` = main window, `Some(id)` = child
+/// `<Window>`): scoped per window root so an unfocused window repainting
+/// never deactivates another focused window's input.
+pub(crate) fn window_focus(surface: &Rc<Surface>, root: Option<NodeId>, has_focus: bool) -> bool {
     let changed = FOCUS.with(|f| {
         let mut f = f.borrow_mut();
         let entry = f.entry(surface.key()).or_default();
-        let changed = entry.inactive == has_focus;
-        entry.inactive = !has_focus;
-        changed
+        let prev = entry.window_active.insert(root, has_focus).unwrap_or(true);
+        prev != has_focus
     });
+    let focused_view = focused(surface);
+    let owns_focus = focused_view
+        .as_ref()
+        .is_some_and(|v| window_root_of(surface, v) == root);
     if changed && !has_focus {
-        disarm(surface);
+        let any_active = FOCUS.with(|f| {
+            f.borrow()
+                .get(&surface.key())
+                .is_some_and(|entry| entry.window_active.values().any(|&active| active))
+        });
+        if owns_focus || !any_active {
+            disarm(surface);
+        }
     }
     if !changed {
         return false;
     }
     blink::update();
-    let Some(view) = focused(surface) else {
+    let Some(view) = focused_view.filter(|v| window_root_of(surface, v) == root) else {
         return false;
     };
     let Some(input) = input_of(&view) else {
@@ -1159,6 +1249,20 @@ pub(crate) fn window_focus(surface: &Rc<Surface>, has_focus: bool) -> bool {
     input.caret_on.set(true);
     view.changed();
     true
+}
+
+/// Cleans up per-window focus state when a child `<Window>` closes.
+pub(crate) fn window_closed(surface: &Surface, root_id: NodeId) {
+    surface
+        .window_focus_requested
+        .borrow_mut()
+        .remove(&Some(root_id));
+    FOCUS.with(|f| {
+        if let Some(entry) = f.borrow_mut().get_mut(&surface.key()) {
+            entry.window_active.remove(&Some(root_id));
+        }
+    });
+    blink::update();
 }
 
 /// The surface's window was presented or stopped being presented
@@ -1194,6 +1298,14 @@ pub(crate) fn surface_stopped(key: u64) {
 /// registers the window's input handler then.
 pub(crate) fn wants_text(surface: &Surface) -> bool {
     focused(surface)
+        .and_then(|v| input_of(&v))
+        .is_some_and(|input| input.config.borrow().editable)
+}
+
+/// True while the focused field belongs to window root `root` and is editable.
+pub(crate) fn wants_text_in(surface: &Surface, root: Option<NodeId>) -> bool {
+    focused(surface)
+        .filter(|v| window_root_of(surface, v) == root)
         .and_then(|v| input_of(&v))
         .is_some_and(|input| input.config.borrow().editable)
 }
@@ -1312,33 +1424,118 @@ pub(crate) mod ime {
         if super::queue_if_unsettled(surface, text) {
             return;
         }
+        apply_replace_text_in_range(surface, range, text);
+    }
+
+    pub(super) fn apply_replace_text_in_range(
+        surface: &Rc<Surface>,
+        range: Option<Range<usize>>,
+        raw_text: &str,
+    ) {
         let Some((view, input)) = field(surface) else {
             return;
         };
-        let composed = input.model.borrow_mut().composition.take().is_some();
-        if composed {
-            input.relayout();
-        } else if let Some(range) = &range {
+        if !input.config.borrow().editable {
+            return;
+        }
+        // Control characters are keys (Return, Backspace, Tab, Escape),
+        // handled (or not) as such. Distinguish an explicit empty replacement
+        // (soft-keyboard Backspace/Delete/Cut) from filtered control chars.
+        let text: String = raw_text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() && !raw_text.is_empty() {
+            return;
+        }
+
+        let marked_info = {
+            let model = input.model.borrow();
+            marked(&model).and_then(|r| {
+                model
+                    .composition
+                    .as_ref()
+                    .map(|c| (r.start, c.text.clone()))
+            })
+        };
+        if let Some((marked_start, marked_text)) = marked_info {
+            if let Some(range) = range.clone()
+                && raw_text.is_empty()
+                && let Some(spliced) =
+                    crate::ime_edit::splice_preedit(&marked_text, marked_start, range, "", None)
+            {
+                input.model.borrow_mut().composition = if spliced.text.is_empty() {
+                    None
+                } else {
+                    Some(Composition::new(
+                        spliced.text,
+                        spliced.cursor_byte,
+                        spliced.target_bytes,
+                    ))
+                };
+                input.relayout();
+                input.goal_x.set(None);
+                input.wake_caret();
+                input.reveal();
+                view.changed();
+                report_composition(surface, &view, &input);
+                return;
+            }
+            let mut commit_text = text;
+            if let Some(range) = range.clone()
+                && let Some(spliced) = crate::ime_edit::splice_preedit(
+                    &marked_text,
+                    marked_start,
+                    range,
+                    &commit_text,
+                    None,
+                )
+            {
+                input.model.borrow_mut().composition = None;
+                input.relayout();
+                commit_text = spliced.text;
+            } else {
+                let mut model = input.model.borrow_mut();
+                if let Some(range) = &range {
+                    let (s, e) = text_range(&model, range);
+                    model.composition = None;
+                    model.select(s, e);
+                } else {
+                    model.composition = None;
+                }
+                drop(model);
+                input.relayout();
+            }
+            if commit_text.is_empty() {
+                if range.is_some() && input.model.borrow().has_selection() {
+                    insert(surface, &view, &input, "", true);
+                } else {
+                    input.reveal();
+                    view.changed();
+                }
+                report_composition(surface, &view, &input);
+                return;
+            }
+            insert(surface, &view, &input, &commit_text, true);
+            // After the committed text's `onChangeText`.
+            report_composition(surface, &view, &input);
+            return;
+        }
+
+        let explicit_delete = raw_text.is_empty();
+        if let Some(range) = &range {
             let mut model = input.model.borrow_mut();
             let (s, e) = text_range(&model, range);
             model.select(s, e);
         }
-        // Control characters are keys (Return, Backspace, Tab, Escape),
-        // handled (or not) as such.
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
         if text.is_empty() {
-            if composed {
-                input.reveal();
-                view.changed();
-                report_composition(surface, &view, &input);
+            if explicit_delete && (range.is_some() || input.model.borrow().has_selection()) {
+                if input.model.borrow().has_selection() {
+                    insert(surface, &view, &input, "", true);
+                } else {
+                    after_edit(surface, &view, &input, false);
+                }
             }
             return;
         }
         insert(surface, &view, &input, &text, true);
-        if composed {
-            // After the committed text's `onChangeText`.
-            report_composition(surface, &view, &input);
-        }
     }
 
     /// `replace_and_mark_text_in_range`: the composition becomes
@@ -1351,31 +1548,85 @@ pub(crate) mod ime {
         text: &str,
         selected: Option<Range<usize>>,
     ) {
-        // A composition needs a settled field. Text typed while the
-        // engine has not handled the key that may move focus is committed
-        // onto the next field instead of marking the one that is leaving.
-        if super::queue_if_unsettled(surface, text) {
+        if super::queue_if_unsettled_preview(surface, range.clone(), text, selected.clone()) {
             return;
         }
+        apply_replace_and_mark_text_in_range(surface, range, text, selected);
+    }
+
+    pub(super) fn apply_replace_and_mark_text_in_range(
+        surface: &Rc<Surface>,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+    ) {
         let Some((view, input)) = field(surface) else {
             return;
         };
         if !input.config.borrow().editable {
             return;
         }
-        let starts = input.model.borrow().composition.is_none();
-        if starts && !text.is_empty() {
-            if let Some(range) = &range {
-                let mut model = input.model.borrow_mut();
-                let (s, e) = text_range(&model, range);
-                model.select(s, e);
+        let marked_info = {
+            let model = input.model.borrow();
+            marked(&model).and_then(|r| {
+                model
+                    .composition
+                    .as_ref()
+                    .map(|c| (r.start, c.text.clone()))
+            })
+        };
+        if let Some((marked_start, marked_text)) = marked_info {
+            if let Some(range) = range {
+                if let Some(spliced) = crate::ime_edit::splice_preedit(
+                    &marked_text,
+                    marked_start,
+                    range.clone(),
+                    text,
+                    selected.clone(),
+                ) {
+                    input.model.borrow_mut().composition = if spliced.text.is_empty() {
+                        None
+                    } else {
+                        Some(Composition::new(
+                            spliced.text,
+                            spliced.cursor_byte,
+                            spliced.target_bytes,
+                        ))
+                    };
+                } else {
+                    let deleted = {
+                        let mut model = input.model.borrow_mut();
+                        let (s, e) = text_range(&model, &range);
+                        model.composition = None;
+                        model.select(s, e);
+                        if model.has_selection() {
+                            model.delete(Unit::Char, false)
+                        } else {
+                            false
+                        }
+                    };
+                    if deleted {
+                        after_edit(surface, &view, &input, true);
+                    }
+                    input.model.borrow_mut().composition = composition(text, selected);
+                }
+            } else {
+                input.model.borrow_mut().composition = composition(text, selected);
             }
-            if input.model.borrow().has_selection() {
-                let deleted = input.model.borrow_mut().delete(Unit::Char, false);
-                after_edit(surface, &view, &input, deleted);
+        } else {
+            if !text.is_empty() {
+                if let Some(range) = &range {
+                    let mut model = input.model.borrow_mut();
+                    let (s, e) = text_range(&model, range);
+                    model.select(s, e);
+                }
+                if input.model.borrow().has_selection() {
+                    let deleted = input.model.borrow_mut().delete(Unit::Char, false);
+                    after_edit(surface, &view, &input, deleted);
+                }
             }
+            input.model.borrow_mut().composition = composition(text, selected);
         }
-        input.model.borrow_mut().composition = composition(text, selected);
         input.relayout();
         input.goal_x.set(None);
         input.wake_caret();
@@ -1711,7 +1962,9 @@ fn return_key(behavior: SubmitBehavior, multiline: bool, modifiers: Modifiers) -
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     let system = surface.text_system.borrow().clone();
     let input = Rc::new(InputState::new(surface.key(), view.id(), system));
-    input.active.set(window_active(surface));
+    input
+        .active
+        .set(is_window_active(surface, window_root_of(surface, view)));
     view.state_mut().input = Some(input);
 }
 
@@ -1949,11 +2202,73 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     view.changed();
 }
 
-/// Characters typed into the focused field (the test agent's), as the
-/// input handler's `replace_text_in_range` brings them.
+/// `Command::SetSelectionAt`: places the caret where a press at `point`
+/// (in `view`'s local coordinates) would land.
+pub(crate) fn set_selection_at(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    point: nsh_core::Point<Points>,
+) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    let content = content_rect(view, &input);
+    let at = input.hit(
+        point.x.0 - content.origin.x.0,
+        point.y.0 - content.origin.y.0,
+    );
+    input.model.borrow_mut().move_to(at, false);
+    input.goal_x.set(None);
+    after_edit(surface, view, &input, false);
+}
+
+/// `Command::CommitComposition`: ends any active IME composition in `view`,
+/// committing what was composed and applying any JS value that waited on it.
+pub(crate) fn commit_composition(surface: &Rc<Surface>, view: &NshView) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    if !input.composing() {
+        return;
+    }
+    let pending = input.pending.borrow_mut().take();
+    let composed = input
+        .model
+        .borrow_mut()
+        .composition
+        .take()
+        .map(|c| c.text)
+        .unwrap_or_default();
+    input.relayout();
+    if let Some((text, count)) = pending {
+        // Per `Command::CommitComposition` contract: when JS wrote a value
+        // during composition, let that value replace what was composed rather
+        // than bumping `count` first (which would drop the pending value as stale).
+        set_value(view, &input, &text, count);
+    } else if !composed.is_empty() {
+        insert(surface, view, &input, &composed, true);
+    } else {
+        input.reveal();
+        view.changed();
+    }
+    report_composition(surface, view, &input);
+}
+
+/// Pastes from the system clipboard into `view` (used by `Command::OpenEditMenu`
+/// when Paste is chosen).
+pub(crate) fn paste_view(surface: &Surface, view: &NshView) {
+    paste(surface, view);
+}
+
+/// Characters typed into the focused field or custom `onTextInput` view (the
+/// test agent's), as the input handler's `replace_text_in_range` brings them.
 #[cfg(feature = "dev")]
 pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
-    ime::replace_text_in_range(surface, None, text);
+    if focused(surface).is_some() {
+        ime::replace_text_in_range(surface, None, text);
+    } else if crate::key_focus::wants_text(surface) {
+        crate::key_focus::ime::replace_text_in_range(surface, None, text);
+    }
 }
 
 /// A pointer event on input `view` (its coordinates); true when handled.
@@ -2143,26 +2458,15 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, view: &NshView) {
     }
     let key = surface.key();
     let view = view.clone();
+    let listens = view.state().events.contains(EventKind::Paste);
     crate::rt::on_app(move |cx| {
-        let item = cx.read_from_clipboard();
-        // Images and files paste too while the app listens to pastes.
-        let listens = view.state().events.contains(EventKind::Paste);
-        let has_text = item
-            .as_ref()
-            .and_then(|item| item.text())
-            .is_some_and(|t| !t.is_empty())
-            || (listens
-                && item.iter().flat_map(|item| item.entries()).any(|entry| {
-                    matches!(
-                        entry,
-                        gpui::ClipboardEntry::Image(_) | gpui::ClipboardEntry::ExternalPaths(_)
-                    )
-                }));
-        if let Some(surface) = Surface::by_key(key)
-            && let Some(input) = input_of(&view)
-        {
-            crate::chrome::popup_actions(&surface, menu_items(&input, has_text, &surface));
-        }
+        crate::system::has_paste_async(cx, listens, move |has_text| {
+            if let Some(surface) = Surface::by_key(key)
+                && let Some(input) = input_of(&view)
+            {
+                crate::chrome::popup_actions(&surface, menu_items(&input, has_text, &surface));
+            }
+        });
     });
 }
 
@@ -2481,19 +2785,23 @@ fn cut(surface: &Surface, view: &NshView, input: &InputState, secure: bool) -> b
 fn paste(surface: &Surface, view: &NshView) {
     let key = surface.key();
     let view = view.clone();
+    let max_bytes = input_of(&view).and_then(|i| i.config.borrow().paste_max_size);
     crate::rt::on_app(move |cx| {
-        let item = cx.read_from_clipboard();
-        let Some(surface) = Surface::by_key(key) else {
-            return;
-        };
-        if focused(&surface).as_ref() != Some(&view) {
-            return;
-        }
-        let Some(input) = input_of(&view) else {
-            return;
-        };
-        let text = item.as_ref().and_then(|item| item.text());
-        paste_content(&surface, &view, &input, pasted_content(text, item));
+        crate::system::read_paste_async(cx, max_bytes, move |paste| {
+            let Some(paste) = paste else {
+                return;
+            };
+            let Some(surface) = Surface::by_key(key) else {
+                return;
+            };
+            if focused(&surface).as_ref() != Some(&view) {
+                return;
+            }
+            let Some(input) = input_of(&view) else {
+                return;
+            };
+            paste_content(&surface, &view, &input, paste);
+        });
     });
 }
 
@@ -2531,51 +2839,47 @@ pub(crate) fn insert_text(surface: &Surface, view: &NshView, text: &str) {
     }
 }
 
-/// The test agent's paste of `content` into the focused input, without
-/// the system's clipboard.
+/// The test agent's paste of `content` into the focused input, dialog input,
+/// or custom `key_focus` view, without the system's clipboard.
 #[cfg(feature = "dev")]
 pub(crate) fn paste_focused(
     surface: &Rc<Surface>,
     content: nsh_core::PasteEvent,
 ) -> Result<(), String> {
-    let view = focused(surface).ok_or("no focused input to paste into")?;
-    let input = input_of(&view).ok_or("the focused view is no input")?;
-    if !input.config.borrow().editable {
-        return Err("the focused input is read-only".into());
+    if crate::system::dialog_ime::active(surface) {
+        crate::system::dialog_ime::char_input(surface, &content.text);
+        return Ok(());
     }
-    paste_content(surface, &view, &input, content);
-    Ok(())
-}
-
-/// A clipboard image as `onPaste` hands it over: named and typed by the
-/// format GPUI read it as. Guessed from its bytes (`PastedFile::image`), an
-/// SVG, an ICO or a Netpbm image would be named `image.png`.
-fn pasted_image(image: gpui::Image) -> nsh_core::PastedFile {
-    nsh_core::PastedFile::new(
-        format!("image.{}", image.format.extension()),
-        image.format.mime_type(),
-        image.bytes,
-    )
-}
-
-/// What clipboard `item` holds, for `onPaste`: `text`, its images and its
-/// local files' `file:` URLs.
-fn pasted_content(text: Option<String>, item: Option<gpui::ClipboardItem>) -> nsh_core::PasteEvent {
-    let mut paste = nsh_core::PasteEvent::new(text.unwrap_or_default());
-    for entry in item.into_iter().flat_map(|item| item.into_entries()) {
-        match entry {
-            gpui::ClipboardEntry::Image(image) => paste.files.push(pasted_image(image)),
-            gpui::ClipboardEntry::ExternalPaths(paths) => paste.uris.extend(
-                paths
-                    .paths()
-                    .iter()
-                    .filter(|path| path.is_absolute())
-                    .map(|path| nsh_core::platform::clipboard::file_url(&path.to_string_lossy())),
-            ),
-            _ => {}
+    if let Some(view) = focused(surface) {
+        let input = input_of(&view).ok_or("the focused view is no input")?;
+        if !input.config.borrow().editable {
+            return Err("the focused input is read-only".into());
+        }
+        paste_content(surface, &view, &input, content);
+        return Ok(());
+    }
+    if let Some(view) = crate::key_focus::focused(surface) {
+        let events = view.state().events;
+        if events.contains(EventKind::Paste) {
+            surface.event(
+                view.id(),
+                EventKind::Paste,
+                EventPayload::Paste(Box::new(content)),
+            );
+            return Ok(());
+        }
+        if events.contains(EventKind::TextInput) {
+            if !content.text.is_empty() {
+                surface.event(
+                    view.id(),
+                    EventKind::TextInput,
+                    EventPayload::Map(vec![("text", PayloadValue::Str(content.text))]),
+                );
+            }
+            return Ok(());
         }
     }
-    paste
+    Err("no focused input to paste into".into())
 }
 
 /// The start or end of the caret's visual line (wrapped lines included).
@@ -2656,10 +2960,16 @@ mod blink {
         FOCUS.with(|f| {
             f.borrow()
                 .iter()
-                .filter(|(key, f)| {
-                    !f.inactive && Surface::by_key(**key).is_some_and(|s| !s.window_hidden.get())
+                .filter_map(|(key, f)| {
+                    let surface = Surface::by_key(*key)?;
+                    if surface.window_hidden.get() {
+                        return None;
+                    }
+                    let view = f.view.clone()?;
+                    let root = window_root_of(&surface, &view);
+                    let active = f.window_active.get(&root).copied().unwrap_or(true);
+                    active.then_some(view)
                 })
-                .filter_map(|(_, f)| f.view.clone())
                 .collect()
         })
     }

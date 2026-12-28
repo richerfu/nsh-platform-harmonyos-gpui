@@ -2,22 +2,27 @@ import { abilityAccessCtrl, Permissions } from "@kit.AbilityKit";
 import { FrameCallback, UIContext } from "@ohos.arkui.UIContext";
 import { BuilderNode } from "@ohos.arkui.node";
 import picker from "@ohos.file.picker";
+import util from "@ohos.util";
+import { WebNetErrorList } from "@ohos.web.netErrorList";
 import webview from "@ohos.web.webview";
 import {
   NshWebContext,
   supportsFolderSelection,
   WebCommand,
   WebHeader,
+  WebSchemeResponse,
   WebSettings,
   WebViewsDriver,
 } from "../core/NshRuntimeTypes";
 
-export { WebCommand, WebHeader, WebSettings };
+export { WebCommand, WebHeader, WebSchemeResponse, WebSettings };
 
 let webEngineInitialized = false;
 let webComponentMounted = false;
 let nextWebNativeTagId = 1;
+let nextGlobalSchemeReqId = 1;
 let incognitoStoreUsers = 0;
+const CUSTOM_SCHEME_RE = /^[a-z][a-z0-9.+-]{0,31}$/;
 
 /** Reference-count live incognito WebViews / ephemeral AuthSessions so clearing
  *  incognito cookies never wipes another concurrently open incognito session. */
@@ -267,6 +272,8 @@ class WebEntry {
   private nextDownloadSeq: number = 1;
   private readonly downloadDelegate: webview.WebDownloadDelegate =
     new webview.WebDownloadDelegate();
+  private schemeHandlers: Map<number, webview.WebResourceHandler> = new Map();
+  private schemeReqIds: Map<webview.WebSchemeHandlerRequest, number> = new Map();
   private inputTimestamp: number = 0;
   private loading: boolean = false;
   private epoch: number = 0;
@@ -345,21 +352,31 @@ class WebEntry {
     this.sdkBusy = true;
     try {
       this.wasWarmMount = webComponentMounted;
-      if (!webEngineInitialized && this.settings.urlSchemes.length > 0) {
+      if (!webEngineInitialized) {
         try {
-          const customSchemes: Array<webview.WebCustomScheme> = [];
+          const customSchemes: Array<webview.WebCustomScheme> = [
+            {
+              schemeName: "nsh-asset",
+              isSupportCORS: true,
+              isSupportFetch: true,
+            },
+          ];
+          const seenSchemes: Set<string> = new Set(["nsh-asset"]);
           for (const scheme of this.settings.urlSchemes) {
-            if (scheme.length > 0) {
+            if (customSchemes.length >= 10) {
+              break;
+            }
+            const norm = scheme.trim().toLowerCase();
+            if (CUSTOM_SCHEME_RE.test(norm) && !seenSchemes.has(norm)) {
+              seenSchemes.add(norm);
               customSchemes.push({
-                schemeName: scheme,
+                schemeName: norm,
                 isSupportCORS: true,
                 isSupportFetch: true,
               });
             }
           }
-          if (customSchemes.length > 0) {
-            webview.WebviewController.customizeSchemes(customSchemes);
-          }
+          webview.WebviewController.customizeSchemes(customSchemes);
         } catch {}
       }
       ensureWebEngineInitialized();
@@ -436,6 +453,7 @@ class WebEntry {
       if (!this.context.webControllerAttached(this.settings.targetId, this.nativeTag)) {
         throw new Error("Native WebView controller attachment was rejected");
       }
+      this.installSchemeHandlers();
       this.downloadDelegate.onBeforeDownload((item: webview.WebDownloadItem) => {
         if (
           this.closed ||
@@ -553,6 +571,133 @@ class WebEntry {
       }
     } catch (error) {
       this.emit("error", String(error));
+    }
+  }
+
+  private installSchemeHandlers(): void {
+    const schemes: string[] = ["nsh-asset"];
+    for (let i = 0; i < this.settings.urlSchemes.length; i++) {
+      if (schemes.length >= 10) {
+        break;
+      }
+      const norm = this.settings.urlSchemes[i].trim().toLowerCase();
+      if (CUSTOM_SCHEME_RE.test(norm) && !schemes.includes(norm)) {
+        schemes.push(norm);
+      }
+    }
+    for (let i = 0; i < schemes.length; i++) {
+      const scheme = schemes[i];
+      try {
+        const handler = new webview.WebSchemeHandler();
+        handler.onRequestStart(
+          (
+            req: webview.WebSchemeHandlerRequest,
+            resHandler: webview.WebResourceHandler,
+          ): boolean => {
+            if (this.closed || !this.context.isActive()) {
+              return false;
+            }
+            const reqId = nextGlobalSchemeReqId++;
+            this.schemeHandlers.set(reqId, resHandler);
+            this.schemeReqIds.set(req, reqId);
+            let range: string | undefined = undefined;
+            try {
+              const headers = req.getHeader();
+              for (let j = 0; j < headers.length; j++) {
+                if (headers[j].headerKey.toLowerCase() === "range") {
+                  range = headers[j].headerValue;
+                  break;
+                }
+              }
+            } catch {}
+            const ok = this.context.webEvent({
+              targetId: this.settings.targetId,
+              phase: "scheme-request",
+              url: req.getRequestUrl(),
+              title: "",
+              loading: this.loading,
+              canGoBack: false,
+              canGoForward: false,
+              reqId,
+              method: req.getRequestMethod(),
+              range,
+            });
+            if (!ok) {
+              this.schemeHandlers.delete(reqId);
+              this.schemeReqIds.delete(req);
+              return false;
+            }
+            return true;
+          },
+        );
+        handler.onRequestStop((req: webview.WebSchemeHandlerRequest): void => {
+          const reqId = this.schemeReqIds.get(req);
+          if (reqId !== undefined) {
+            this.schemeReqIds.delete(req);
+            this.schemeHandlers.delete(reqId);
+            this.context.webEvent({
+              targetId: this.settings.targetId,
+              phase: "scheme-stop",
+              url: "",
+              title: "",
+              loading: this.loading,
+              canGoBack: false,
+              canGoForward: false,
+              reqId,
+            });
+          }
+        });
+        this.controller.setWebSchemeHandler(scheme, handler);
+      } catch (error) {
+        console.warn(`[NSH] setWebSchemeHandler(${scheme}) failed: ${String(error)}`);
+      }
+    }
+  }
+
+  handleSchemeResponse(resp: WebSchemeResponse): void {
+    const handler = this.schemeHandlers.get(resp.reqId);
+    if (!handler) {
+      return;
+    }
+    this.schemeHandlers.delete(resp.reqId);
+    if (this.closed) {
+      try {
+        handler.didFail(WebNetErrorList.ERR_ABORTED);
+      } catch {}
+      return;
+    }
+    try {
+      if (resp.status <= 0) {
+        handler.didFail(WebNetErrorList.ERR_FAILED);
+        return;
+      }
+      const response = new webview.WebSchemeHandlerResponse();
+      response.setStatus(resp.status);
+      response.setStatusText(resp.statusText.length > 0 ? resp.statusText : "OK");
+      response.setMimeType(
+        resp.mimeType.length > 0 ? resp.mimeType : "application/octet-stream",
+      );
+      response.setEncoding("utf-8");
+      response.setHeaderByName("Access-Control-Allow-Origin", "*", true);
+      for (let i = 0; i < resp.headers.length; i++) {
+        const h = resp.headers[i];
+        response.setHeaderByName(h.headerKey, h.headerValue, true);
+      }
+      handler.didReceiveResponse(response);
+      if (resp.bodyBase64.length > 0) {
+        const bytes = new util.Base64Helper().decodeSync(resp.bodyBase64);
+        if (bytes.byteLength > 0) {
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          handler.didReceiveResponseBody(copy.buffer);
+        }
+      }
+      handler.didFinish();
+    } catch (error) {
+      console.warn(`[NSH] scheme response delivery failed: ${String(error)}`);
+      try {
+        handler.didFail(WebNetErrorList.ERR_FAILED);
+      } catch {}
     }
   }
 
@@ -1139,6 +1284,11 @@ class WebEntry {
   private key(name: string): void {
     const code =
       name === "Enter" ? 2054 : name === "Tab" ? 2049 : name === "Backspace" ? 2055 : 2070;
+    const id = this.webId();
+    const ui = this.webUIContext();
+    try {
+      ui.getFocusController().requestFocus(id);
+    } catch {}
     for (const type of [KeyType.Down, KeyType.Up]) {
       const event: KeyEvent = {
         type,
@@ -1151,10 +1301,6 @@ class WebEntry {
         intentionCode: -1,
         stopPropagation: (): void => {},
       };
-      const id = `nsh-web-${this.settings.targetId}`;
-      const ui = this.context.getUIContextFor
-        ? this.context.getUIContextFor(id)
-        : this.context.getUIContext();
       ui.dispatchKeyEvent(id, event);
     }
   }
@@ -1163,8 +1309,23 @@ class WebEntry {
     if (!this.context.isActive()) {
       return;
     }
+    if (command.kind === "cancel-evaluate") {
+      const reqId = command.requestId ?? "";
+      if (reqId.length > 0) {
+        this.pendingCommands = this.pendingCommands.filter(
+          (pending: WebCommand): boolean =>
+            !(pending.kind === "evaluate" && pending.requestId === reqId),
+        );
+      }
+      return;
+    }
     if (this.closed) {
-      if (command.requestId) {
+      if (command.kind === "evaluate") {
+        const req = Number(command.requestId ?? 0);
+        if (req > 0) {
+          this.context.webScriptResult?.(this.settings.targetId, req, undefined);
+        }
+      } else if (command.requestId) {
         this.emitWebReply(command.requestId, false, "WebView is closed");
       }
       return;
@@ -1260,7 +1421,11 @@ class WebEntry {
           })
           .catch((error: Error) => this.emit("error", String(error)));
       } else if (command.kind === "reload") {
-        this.controller.refresh();
+        if (!this.sourceApplied) {
+          this.applySource();
+        } else {
+          this.controller.refresh();
+        }
       } else if (command.kind === "go-back") {
         if (this.controller.accessBackward()) {
           this.controller.backward();
@@ -1324,6 +1489,13 @@ class WebEntry {
       return;
     }
     this.closed = true;
+    for (const handler of Array.from(this.schemeHandlers.values())) {
+      try {
+        handler.didFail(WebNetErrorList.ERR_ABORTED);
+      } catch {}
+    }
+    this.schemeHandlers.clear();
+    this.schemeReqIds.clear();
     for (const pair of Array.from(this.downloads.entries())) {
       const id = pair[0];
       const item = pair[1];
@@ -1352,7 +1524,12 @@ class WebEntry {
     }
     this.epoch++;
     for (const pending of this.pendingCommands) {
-      if (pending.requestId) {
+      if (pending.kind === "evaluate") {
+        const req = Number(pending.requestId ?? 0);
+        if (req > 0) {
+          this.context.webScriptResult?.(this.settings.targetId, req, undefined);
+        }
+      } else if (pending.requestId) {
         this.emitWebReply(pending.requestId, false, "WebView disposed");
       }
     }
@@ -1425,6 +1602,10 @@ export class NativeWebViews implements WebViewsDriver {
     for (const command of commands) {
       this.entries.get(command.targetId)?.command(command);
     }
+  }
+
+  schemeResponse(targetId: number, response: WebSchemeResponse): void {
+    this.entries.get(targetId)?.handleSchemeResponse(response);
   }
 
   dispose(context: NshWebContext): void {

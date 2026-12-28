@@ -10,6 +10,39 @@ pub(crate) fn valid_path(path: &str) -> bool {
     !path.contains(['\\', '\0']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// Normalizes a `nsh.devUrl` launch parameter (`http://127.0.0.1:8790` or
+/// `ws://127.0.0.1:8790/ws`) into the WebSocket URL [`nsh_dev::DevClient`]
+/// expects.
+#[cfg_attr(not(feature = "dev"), allow(dead_code))]
+pub(crate) fn normalize_dev_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("ws://") {
+        ("ws://", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+        ("wss://", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("ws://", rest)
+    } else {
+        ("wss://", trimmed.strip_prefix("https://")?)
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    let path_start = rest.find('/');
+    let suffix = match path_start {
+        None => format!("{rest}/ws"),
+        Some(idx) if rest[idx..].is_empty() || &rest[idx..] == "/" => {
+            format!("{}/ws", &rest[..idx])
+        }
+        Some(_) => rest.to_owned(),
+    };
+    Some(format!("{scheme}{suffix}"))
+}
+
 /// Whether `bytes` are QuickJS bytecode (NSH's compiled bundles) rather than
 /// source: bytecode starts with its format's version byte, which
 /// `nsh_engine::BYTECODE_VERSION` names (`…/bc<N>/…`); source text never
@@ -85,6 +118,32 @@ mod tests {
         ] {
             assert_eq!(super::asset_path(uri), None, "{uri:?}");
         }
+    }
+
+    #[test]
+    fn dev_url_override_normalizes_http_and_ws_urls() {
+        assert_eq!(
+            super::normalize_dev_url("http://127.0.0.1:8790").as_deref(),
+            Some("ws://127.0.0.1:8790/ws")
+        );
+        assert_eq!(
+            super::normalize_dev_url("http://127.0.0.1:8790/").as_deref(),
+            Some("ws://127.0.0.1:8790/ws")
+        );
+        assert_eq!(
+            super::normalize_dev_url("https://dev.example.com:8443").as_deref(),
+            Some("wss://dev.example.com:8443/ws")
+        );
+        assert_eq!(
+            super::normalize_dev_url("ws://127.0.0.1:8790/ws").as_deref(),
+            Some("ws://127.0.0.1:8790/ws")
+        );
+        assert_eq!(
+            super::normalize_dev_url("ws://127.0.0.1:8790").as_deref(),
+            Some("ws://127.0.0.1:8790/ws")
+        );
+        assert_eq!(super::normalize_dev_url(""), None);
+        assert_eq!(super::normalize_dev_url("ftp://127.0.0.1:8790"), None);
     }
 
     #[cfg(feature = "js")]

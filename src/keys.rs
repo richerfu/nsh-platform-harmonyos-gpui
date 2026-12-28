@@ -123,7 +123,29 @@ pub(crate) fn modifiers(m: &gpui::Modifiers) -> crate::input::Modifiers {
         ctrl: m.control,
         alt: m.alt,
         meta: m.platform,
+        alt_graph: false,
     }
+}
+
+/// Whether `keystroke` represents AltGr character production rather than a
+/// keyboard shortcut.
+pub(crate) fn is_alt_graph_keystroke(keystroke: &gpui::Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    crate::altgr::is_alt_graph(
+        &keystroke.key,
+        keystroke.key_char.as_deref(),
+        m.control,
+        m.alt,
+        m.platform,
+        m.function,
+    )
+}
+
+/// GPUI's keystroke modifiers as the input code's, including `alt_graph`.
+pub(crate) fn keystroke_modifiers(keystroke: &gpui::Keystroke) -> crate::input::Modifiers {
+    let mut mods = modifiers(&keystroke.modifiers);
+    mods.alt_graph = is_alt_graph_keystroke(keystroke);
+    mods
 }
 
 /// GPUI's modifiers as the keymap's (the raw key events').
@@ -227,7 +249,8 @@ impl RawKey {
     }
 
     fn new(keystroke: &gpui::Keystroke, down: bool, repeat: bool) -> Self {
-        let modifiers = key_modifiers(&keystroke.modifiers);
+        let mut modifiers = key_modifiers(&keystroke.modifiers);
+        modifiers.alt_graph = is_alt_graph_keystroke(keystroke);
         let stroke = source_stroke(&keystroke.key, modifiers);
         RawKey {
             down,
@@ -241,14 +264,11 @@ impl RawKey {
 
     /// The characters the key types, in their case (Shift's `A`, the
     /// layout's `é` or `ж`), with the modifiers it was typed with: AltGr
-    /// ([`KeyModifiers::alt_graph`]) where Control and Alt typed a
-    /// character the key does not name (Windows reports AltGr as both).
-    /// `None` for a key that types nothing.
+    /// ([`KeyModifiers::alt_graph`]) when the platform produced a printable
+    /// character via AltGr. `None` for a key that types nothing.
     pub(crate) fn typed(&self) -> Option<(&str, KeyModifiers)> {
         let text = self.typed.as_ref()?;
-        let mut modifiers = self.modifiers;
-        modifiers.alt_graph = alt_graph(modifiers, text, self.stroke.as_ref());
-        Some((text.as_ref(), modifiers))
+        Some((text.as_ref(), self.modifiers))
     }
 
     /// The source's key as a canonical shortcut keystroke
@@ -280,20 +300,6 @@ fn typed_text(keystroke: &gpui::Keystroke) -> Option<SharedString> {
     let text = keystroke.key_char.as_deref()?;
     (!text.is_empty() && !text.chars().any(char::is_control))
         .then(|| SharedString::from(text.to_string()))
-}
-
-/// Whether Control and Alt held off Apple platforms typed `text` from the
-/// layout's AltGr level: it is not the character the key names (AltGr+Q's
-/// `@` on a German layout, not Control+Alt+Q's `q`).
-fn alt_graph(modifiers: KeyModifiers, text: &str, stroke: Option<&Keystroke>) -> bool {
-    if cfg!(target_os = "macos") || !(modifiers.ctrl && modifiers.alt) {
-        return false;
-    }
-    let mut chars = text.chars();
-    match (chars.next(), chars.next(), stroke.map(|s| s.key)) {
-        (Some(c), None, Some(ShortcutKey::Char(k))) => c.to_ascii_lowercase() != k,
-        _ => true,
-    }
 }
 
 /// The key's name: the character the platform reports it types (its case

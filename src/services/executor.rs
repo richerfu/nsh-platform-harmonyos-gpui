@@ -33,7 +33,6 @@ impl Executor {
             .as_ref()
             .map_err(ToString::to_string)
     }
-    #[cfg(any(feature = "js", test))]
     pub(crate) fn assets() -> Result<&'static Self, String> {
         static POOL: OnceLock<std::io::Result<Executor>> = OnceLock::new();
         POOL.get_or_init(|| Self::new("nsh-web-asset", 2, 256))

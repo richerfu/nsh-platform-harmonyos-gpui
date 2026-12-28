@@ -345,7 +345,9 @@ pub(crate) fn config(
     indicator: bool,
     replaced: bool,
     mirrored: bool,
+    keyboard_dismiss: nsh_core::KeyboardDismissMode,
 ) {
+    view.state_mut().keyboard_dismiss = keyboard_dismiss;
     shared::config(
         &Host::new(surface, view),
         horizontal,
@@ -353,6 +355,11 @@ pub(crate) fn config(
         replaced,
         mirrored,
     );
+}
+
+/// The scroll view's configured `keyboardDismissMode`.
+pub(crate) fn keyboard_dismiss_mode(view: &NshView) -> nsh_core::KeyboardDismissMode {
+    view.state().keyboard_dismiss
 }
 
 /// `ScrollContent`.

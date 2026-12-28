@@ -143,10 +143,11 @@ See [Architecture](docs/architecture.md), [Embedding](docs/embedding.md) and the
 - The screenshots above show a signed ARM64 debug HAP. The stock quotes and chat replies are demo data.
   To try the same screens, run `nsh run examples/gallery --target harmonyos-gpui` from an NSH 0.11.0 checkout.
   The phone could not load the remote thumbnails, so the Photos screenshot uses the same Gallery images bundled in the HAP.
-- All five [device tests](examples/testing) passed on an API 26 ARM64 2in1 emulator. They cover platform
-  identity, polygon hit testing, scoped text queries, the layout tree, video, ArkWeb and child windows.
+- All six [device tests](examples/testing) passed on API 26 ARM64 HarmonyOS 2in1 and phone devices. They cover
+  platform identity, polygon hit testing and clipping, gradient text, custom shaders, modal and navigation back
+  handling, dialogs, scoped text queries, the layout tree, video, ArkWeb and child windows.
 - The [TSX counter](docs/screenshots/counter.jpeg) and [Rust counter](docs/screenshots/counter-rust.jpeg)
-  run on the emulator. Speech verification reached the permission dialog. Live recognition, HMS sharing,
+  run on both devices and the emulator. Speech verification reached the permission dialog. Live recognition, HMS sharing,
   tray and trash, OpenHarmony hardware, other architectures and release signing still need verification.
 
 ## Following NSH
