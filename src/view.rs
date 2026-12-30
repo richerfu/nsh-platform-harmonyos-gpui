@@ -128,6 +128,8 @@ pub(crate) struct ViewState {
     pub(crate) canvas: Option<crate::canvas::CanvasState>,
     /// What a shader draws under the children ([`crate::shader`]).
     pub(crate) shader: Option<crate::shader::ShaderState>,
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu: Option<crate::gpu::GpuItem>,
     /// Text field (input views).
     pub(crate) input: Option<Rc<crate::text_input::InputState>>,
     /// Hosted items, drawn above the children.
@@ -164,6 +166,8 @@ impl ViewState {
             image: None,
             canvas: None,
             shader: None,
+            #[cfg(feature = "gpu")]
+            gpu: None,
             input: None,
             natives: Vec::new(),
             overflow: None,

@@ -2608,7 +2608,7 @@ dependencies = [
 [[package]]
 name = "gpui-ohos"
 version = "0.0.1-beta.3"
-source = "git+https://github.com/ohos-rs/gpui-ohos?rev=e175e52de691d6aa59c88191decb8405a752755e#e175e52de691d6aa59c88191decb8405a752755e"
+source = "git+https://github.com/ohos-rs/gpui-ohos?rev=7bf286ddff725b796417e00bf6ef37660c4fdf12#7bf286ddff725b796417e00bf6ef37660c4fdf12"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit 0.25.2",
@@ -4392,14 +4392,19 @@ dependencies = [
  "nsh-platform-android",
  "nsh-platform-apple",
  "nsh-platform-ios",
+ "nsh-platform-macos",
+ "nsh-platform-windows",
  "objc2",
  "objc2-core-foundation",
+ "objc2-core-location",
  "objc2-foundation",
  "objc2-ui-kit",
  "tokio",
+ "url",
  "wasm-bindgen",
  "web-sys",
  "windows",
+ "windows-collections",
 ]
 
 [[package]]
@@ -4537,6 +4542,7 @@ name = "nsh-platform-harmonyos-gpui"
 version = "0.11.0"
 dependencies = [
  "anyhow",
+ "ash",
  "base64 0.22.1",
  "clap",
  "crossbeam-channel",
@@ -4547,6 +4553,7 @@ dependencies = [
  "gpui-ohos",
  "image",
  "json5",
+ "khronos-egl",
  "log",
  "napi-build-ohos",
  "napi-derive-ohos",
@@ -4556,16 +4563,22 @@ dependencies = [
  "nsh-dev",
  "nsh-engine",
  "nsh-extra",
+ "nsh-gpu",
  "nsh-package",
  "nsh-testing",
  "nsh-updater",
+ "ohos-ability-access-control-binding",
  "ohos-avplayer-binding",
+ "ohos-camera-binding",
  "ohos-hilog-binding",
+ "ohos-image-native-binding",
+ "ohos-location-binding",
  "ohos-net-connection-binding",
  "ohos-vibrator-binding",
  "openharmony-ability",
  "openharmony-ability-plugin-window",
  "percent-encoding",
+ "pollster 0.4.0",
  "quick-xml",
  "raw-window-handle",
  "rustc-hash 2.1.3",
@@ -4573,6 +4586,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tiny-skia 0.11.4",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
  "ttf-parser",
  "unicode-bidi",
@@ -4607,6 +4621,60 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nsh-platform-macos"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf871d70af90339be4b008449a386ed380cac71a38fa83e9e1435fa89bf9eea5"
+dependencies = [
+ "block2",
+ "crossbeam-channel",
+ "dispatch2",
+ "libc",
+ "log",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-platform-apple",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "objc2-foundation",
+ "objc2-image-io",
+ "objc2-io-kit",
+ "objc2-io-surface",
+ "objc2-quartz-core",
+ "rustc-hash 2.1.3",
+ "serde_json",
+ "unicode-bidi",
+]
+
+[[package]]
+name = "nsh-platform-windows"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aee8da78da814e4e4c302709c1fa8004aff486861c35dc3ef38de46c1298855"
+dependencies = [
+ "cc",
+ "crossbeam-channel",
+ "image",
+ "log",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "rustc-hash 2.1.3",
+ "serde_json",
+ "skrifa 0.44.0",
+ "unicode-bidi",
+ "unicode-properties",
+ "url",
+ "windows",
+ "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -4805,6 +4873,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-location"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca347214e24bc973fc025fd0d36ebb179ff30536ed1f80252706db19ee452009"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-core-text"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4851,6 +4929,16 @@ checksum = "32b0446e98cf4a784cc7a0177715ff317eeaa8463841c616cfc78aa4f953c4ea"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
+]
+
+[[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "libc",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -4915,6 +5003,21 @@ checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "ohos-ability-access-control-binding"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3511b3b4ca1fbc3c84aa8c1c81eb50c70c53048c12d304f941ba036b40e87cd2"
+dependencies = [
+ "ohos-ability-access-control-sys",
+]
+
+[[package]]
+name = "ohos-ability-access-control-sys"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d492fc7f920025eda09e813c817783edf90591f3a743a070eae7fa3b058f5dd8"
 
 [[package]]
 name = "ohos-accessibility-binding"
@@ -5022,6 +5125,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0232925d838d91f51b8a4d6f938ab5068bd0fe61e46c49362bc23af19ec75124"
 dependencies = [
  "ohos-native-window-sys",
+]
+
+[[package]]
+name = "ohos-camera-binding"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7976ce182c51aeb83297f9a6e7ec145f3945aca9af449aac1d9870ecbafe4e6f"
+dependencies = [
+ "ohos-camera-sys",
+ "ohos-enum-derive",
+ "ohos-image-native-binding",
+ "ohos-native-window-sys",
+ "ohos-xcomponent-binding",
+]
+
+[[package]]
+name = "ohos-camera-sys"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a462d39d33d138e1086d2abe4689f426eb4627ed2028733efac9f3769583cdcd"
+dependencies = [
+ "ohos-image-native-sys",
 ]
 
 [[package]]
@@ -5208,6 +5333,22 @@ name = "ohos-input-method-sys"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cf38704ff06be3ca77de9595511c6462dc3c4f3cc02ebe0c0b5fa10aecc3357"
+
+[[package]]
+name = "ohos-location-binding"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc020e44ada406ed6713ca6db4ff5ad7c2da260ca0930fff8ddf7482b0111c40"
+dependencies = [
+ "ohos-enum-derive",
+ "ohos-location-sys",
+]
+
+[[package]]
+name = "ohos-location-sys"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e204083b27232ee898301950ee4e047d4d9c2c8da1a3fbed4716c0e755045c8"
 
 [[package]]
 name = "ohos-multi-modal-input-binding"
@@ -5456,9 +5597,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4a5e9d69ebd8ade5a901e7860862043ce6256d6ff28edd4024889402c4b2416"
+checksum = "7e1ece1f1f13930b3ef405a4fbae8f6527598d5809a1c97691f145505d652f62"
 dependencies = [
  "futures-channel",
  "log",
@@ -5475,6 +5616,7 @@ dependencies = [
  "ohos-udmf-binding",
  "ohos-window-manager-binding",
  "ohos-xcomponent-binding",
+ "raw-window-handle",
 ]
 
 [[package]]
@@ -5515,9 +5657,9 @@ dependencies = [
 
 [[package]]
 name = "openharmony-ability-plugin-menu"
-version = "1.0.0-beta.8"
+version = "1.0.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "332b5ee56a691e849ea99868ecaada9b0382b398aeb4d6ea7e399286aebf260e"
+checksum = "cd166b4a1eb2ac09e1e785c949f677b283a4c7eb683cb3650defe5a29099f2cf"
 dependencies = [
  "crossbeam-channel",
  "napi-derive-ohos",

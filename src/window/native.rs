@@ -40,6 +40,7 @@ struct PendingNativeOps {
 }
 
 thread_local! {
+    static REGIONS: RefCell<FxHashMap<i64,Regions>>=RefCell::default();
     static METRICS: RefCell<FxHashMap<i64, NativeWindowMetrics>> = RefCell::default();
     static PENDING: RefCell<FxHashMap<AnyWindowHandle, PendingNativeOps>> = RefCell::default();
 }
@@ -57,6 +58,11 @@ pub(crate) fn on_metrics(data: &Value) {
     let Some(window_id) = data["windowId"].as_i64() else {
         return;
     };
+    if let Some(raw) = data.get("regions")
+        && let Ok(regions) = serde_json::from_value::<Regions>(raw.clone())
+    {
+        REGIONS.with(|map| map.borrow_mut().insert(window_id, regions));
+    }
     METRICS.with(|map| {
         let mut map = map.borrow_mut();
         let entry = map.entry(window_id).or_default();
@@ -299,12 +305,67 @@ pub(crate) fn displays(cx: &gpui::App) -> Vec<(gpui::DisplayId, gpui::Bounds<gpu
     super::gpui_displays(cx)
 }
 
-/// No display reports a cutout here.
+#[derive(serde::Deserialize)]
+struct Regions {
+    display: u64,
+    offset: [f32; 2],
+    cutouts: Vec<[f32; 4]>,
+    creases: Vec<[f32; 4]>,
+}
+
+fn logical_rect([x, y, w, h]: [f32; 4]) -> nsh_core::Bounds<Points> {
+    nsh_core::Bounds {
+        origin: nsh_core::Point::new(Points(x), Points(y)),
+        size: nsh_core::Size::new(Points(w), Points(h)),
+    }
+}
+
+pub(crate) fn reserved_regions(
+    window: &Window,
+    frame: [f32; 4],
+) -> nsh_core::platform::ReservedRegions {
+    use nsh_core::platform::{ReservedRegion, ReservedRegionKind as Kind, ReservedRegions};
+    let id = window_id(window).unwrap_or_default();
+    REGIONS.with(|m| {
+        let m = m.borrow();
+        let Some(r) = m.get(&id) else {
+            return ReservedRegions::default();
+        };
+        let regions = r
+            .cutouts
+            .iter()
+            .map(|r| (Kind::Occlusion, r))
+            .chain(r.creases.iter().map(|r| (Kind::Division, r)))
+            .filter_map(|(kind, rect)| {
+                crate::viewport::region(frame, *rect)
+                    .map(|rect| ReservedRegion::new(kind, logical_rect(rect)))
+            });
+        ReservedRegions::new(regions)
+    })
+}
+
 pub(crate) fn cutouts(
-    _id: gpui::DisplayId,
-    _bounds: nsh_core::Bounds<nsh_core::Points>,
-) -> Vec<nsh_core::Bounds<nsh_core::Points>> {
-    Vec::new()
+    id: gpui::DisplayId,
+    bounds: nsh_core::Bounds<Points>,
+) -> Vec<nsh_core::Bounds<Points>> {
+    REGIONS.with(|m| {
+        let m = m.borrow();
+        let mut out = Vec::new();
+        for r in m.values().filter(|r| gpui::DisplayId::new(r.display) == id) {
+            for &[x, y, w, h] in &r.cutouts {
+                let rect = logical_rect([
+                    bounds.origin.x.0 + x + r.offset[0],
+                    bounds.origin.y.0 + y + r.offset[1],
+                    w,
+                    h,
+                ]);
+                if !out.contains(&rect) {
+                    out.push(rect);
+                }
+            }
+        }
+        out
+    })
 }
 
 pub(crate) fn run_in_background() {}

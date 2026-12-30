@@ -1,3 +1,5 @@
+import { onAbilityWant } from "../core/NativeExtensions";
+import { onPushAbilityCreate } from "../features/NativePush";
 import AbilityConstant from "@ohos.app.ability.AbilityConstant";
 import { Configuration } from "@ohos.app.ability.Configuration";
 import Want from "@ohos.app.ability.Want";
@@ -38,6 +40,10 @@ export default class EntryAbility extends NativeAbility {
     if (typeof devUrl === "string" && devUrl.length > 0) {
       AppStorage.setOrCreate("nsh.devUrl", devUrl);
     }
+    onAbilityWant(want, "create");
+    if (FEATURE_PUSH) {
+      onPushAbilityCreate(this);
+    }
     onNotificationWant(want, this.context);
     onSharedFilesWant(want, this.context);
     super.onCreate(want, launchParam);
@@ -49,12 +55,23 @@ export default class EntryAbility extends NativeAbility {
       AppStorage.setOrCreate("nsh.devUrl", devUrl);
       this.context.eventHub.emit("nsh.devUrl", devUrl);
     }
+    onAbilityWant(want, "new-want");
     const isNotification = onNotificationWant(want, this.context);
     const hasSharedFiles = onSharedFilesWant(want, this.context);
     if (!isNotification && !hasSharedFiles) {
       this.context.eventHub.emit("nsh.reopen");
     }
     super.onNewWant(want, launchParam);
+  }
+
+  onForeground(): void {
+    super.onForeground();
+    this.context.eventHub.emit("nsh.foreground", true);
+  }
+
+  onBackground(): void {
+    this.context.eventHub.emit("nsh.foreground", false);
+    super.onBackground();
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {

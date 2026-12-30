@@ -17,7 +17,7 @@ check() {
   cargo clippy --locked --lib --target "$target" "$@" -- -D warnings
 }
 check --no-default-features
-for features in js backend dev backend,speech dev,api-26; do
+for features in js backend dev backend,api-23 backend,speech backend,location,camera,photos,push,share dev,api-26; do
   check --features "$features"
 done
 check --all-features

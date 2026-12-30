@@ -35,7 +35,28 @@ path = "src/main.rs"
 [features]
 default = []
 js = ["nsh-engine/js-core", "dep:nsh-package"]
-speech = ["dep:nsh-extra"]
+speech = ["dep:nsh-extra", "nsh-extra/speech"]
+# Registers the HarmonyOS LocationKit backend with `nsh-extra`'s `location`
+# module when an app enables `nsh-extra`'s `location` feature.
+location = [
+  "dep:nsh-extra",
+  "nsh-extra/location",
+  "dep:ohos-ability-access-control-binding",
+  "dep:ohos-location-binding",
+]
+# Registers the HarmonyOS system camera picker with `nsh-extra`'s `camera`
+# module when an app enables `nsh-extra`'s `camera` feature.
+camera = ["dep:nsh-extra", "nsh-extra/camera", "dep:ohos-camera-binding"]
+# Registers the HarmonyOS photo library backend with `nsh-extra`'s `photos`
+# module when an app enables `nsh-extra`'s `photos` feature.
+photos = ["dep:nsh-extra", "nsh-extra/photos", "dep:ohos-ability-access-control-binding"]
+# Registers the HarmonyOS push provider with `nsh-extra`'s `push` module
+# when an app enables `nsh-extra`'s `push` feature.
+push = ["dep:nsh-extra", "nsh-extra/push"]
+# Registers the HarmonyOS share sheet with `nsh-extra`'s `share` module when
+# an app enables `nsh-extra`'s `share` feature.
+share = ["dep:nsh-extra", "nsh-extra/share"]
+gpu = ["dep:nsh-gpu", "dep:ash", "dep:khronos-egl", "dep:pollster"]
 dev = ["backend", "dep:openharmony-ability-plugin-window", "dep:nsh-dev", "dep:nsh-testing"]
 net = ["nsh-core/loader", "nsh-engine/net"]
 svg = ["nsh-core/svg"]
@@ -53,7 +74,8 @@ websocket = ["nsh-core/websocket", "nsh-engine/websocket"]
 updater = ["nsh-core/updater", "nsh-engine/updater"]
 backend = ["js", "net", "svg", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater"]
 native-vsync = ["gpui/native-vsync"]
-api-26 = ["gpui/api-26", "ohos-avplayer-binding/api-26"]
+api-23 = ["gpui/api-23", "ohos-avplayer-binding/api-23"]
+api-26 = ["api-23", "gpui/api-26", "ohos-avplayer-binding/api-26"]
 
 [dependencies]
 anyhow = "1"
@@ -77,8 +99,8 @@ serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 # The Fast core at this revision is the same 0.1.23 as NSH 0.11.
-gpui = { package = "gpui-ohos", git = "https://github.com/ohos-rs/gpui-ohos", rev = "e175e52de691d6aa59c88191decb8405a752755e", features = ["fast", "api-19"] }
-openharmony-ability = "=1.0.0-beta.8"
+gpui = { package = "gpui-ohos", git = "https://github.com/ohos-rs/gpui-ohos", rev = "7bf286ddff725b796417e00bf6ef37660c4fdf12", features = ["fast", "api-20"] }
+openharmony-ability = "=1.0.0-beta.11"
 ohos-hilog-binding = { version = "0.2.6", features = ["log"] }
 nsh-core = { version = "0.11", features = ["animation", "loader"] }
 nsh-engine = { version = "0.11", default-features = false }
@@ -86,7 +108,16 @@ nsh-package = { version = "0.11", optional = true }
 nsh-base = { version = "0.11", default-features = false }
 nsh-dev = { version = "0.11", features = ["client"], optional = true }
 nsh-testing = { version = "0.11", features = ["agent"], default-features = false, optional = true }
-nsh-extra = { version = "0.11", default-features = false, features = ["speech"], optional = true }
+ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
+khronos-egl = { version = "6", default-features = false, features = ["static", "no-pkg-config", "1_5"], optional = true }
+pollster = { version = "0.4", optional = true }
+nsh-gpu = { version = "0.11", optional = true }
+tokio = { version = "1", default-features = false, features = ["sync", "rt", "time"] }
+ohos-ability-access-control-binding = { version = "0.1.4", default-features = false, optional = true }
+ohos-camera-binding = { version = "0.3.6", default-features = false, features = ["api-20"], optional = true }
+ohos-location-binding = { version = "0.1.0", default-features = false, features = ["api-20"], optional = true }
+ohos-image-native-binding = { version = "0.1.0", default-features = false, features = ["api-20"] }
+nsh-extra = { version = "0.11", default-features = false, optional = true }
 napi-ohos = { version = "1.2", default-features = false, features = ["napi8", "serde-json", "tokio_rt"] }
 napi-derive-ohos = "1.2"
 openharmony-ability-plugin-window = { version = "1.0.0-beta.8", optional = true }
@@ -111,6 +142,7 @@ unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 
 [target.'cfg(not(target_env = "ohos"))'.dev-dependencies]
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 tempfile = "3"
 ureq = "~3.5.2"
 rustc-hash = "2.1"

@@ -243,6 +243,8 @@ pub(crate) fn native_metrics(data: &serde_json::Value) {
     crate::system::lifecycle_changed();
 }
 
+pub(crate) use native::reserved_regions;
+
 /// Returns SceneBoard title-bar insets for `window`, if reported.
 pub(crate) fn native_title_bar_insets(window: &Window) -> Option<Edges<Points>> {
     native::title_bar_insets(window)

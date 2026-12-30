@@ -112,6 +112,8 @@ export class AvVideoPlayer {
   naturalWidth: number = 0;
   naturalHeight: number = 0;
   hasRenderedFrame: boolean = false;
+  fullscreen: boolean = false;
+  onFullscreen?: (active: boolean) => void;
   uiPlaying: boolean = false;
   uiCurrentSec: number = 0;
   uiDurationSec: number = 0;
@@ -574,10 +576,10 @@ struct NativeVideoSurface {
   private surfaceWidth(): Length {
     const vw = this.player.naturalWidth;
     const vh = this.player.naturalHeight;
-    if (vw <= 0 || vh <= 0 || this.boxW <= 0 || this.boxH <= 0 || this.player.props.fit === "fill") {
+    if (vw <= 0 || vh <= 0 || this.boxW <= 0 || this.boxH <= 0 || (!this.player.fullscreen && this.player.props.fit === "fill")) {
       return "100%";
     }
-    const fit = this.player.props.fit;
+    const fit = this.player.fullscreen ? "contain" : this.player.props.fit;
     if (fit === "none") {
       return vw;
     }
@@ -595,10 +597,10 @@ struct NativeVideoSurface {
   private surfaceHeight(): Length {
     const vw = this.player.naturalWidth;
     const vh = this.player.naturalHeight;
-    if (vw <= 0 || vh <= 0 || this.boxW <= 0 || this.boxH <= 0 || this.player.props.fit === "fill") {
+    if (vw <= 0 || vh <= 0 || this.boxW <= 0 || this.boxH <= 0 || (!this.player.fullscreen && this.player.props.fit === "fill")) {
       return "100%";
     }
-    const fit = this.player.props.fit;
+    const fit = this.player.fullscreen ? "contain" : this.player.props.fit;
     if (fit === "none") {
       return vh;
     }
@@ -664,6 +666,12 @@ struct NativeVideoSurface {
           )
             .fontSize(11)
             .fontColor(Color.White);
+          Button(this.player.fullscreen ? "Exit" : "Full")
+            .height(28)
+            .fontSize(12)
+            .fontColor(Color.White)
+            .backgroundColor("#88000000")
+            .onClick((): void => this.player.onFullscreen?.(!this.player.fullscreen));
         }
         .width("100%")
         .padding({ left: 10, right: 10, top: 6, bottom: 6 })

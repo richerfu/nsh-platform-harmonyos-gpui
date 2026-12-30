@@ -819,9 +819,9 @@ impl Focusable for AppView {
     }
 }
 
-/// The window's input handler while a field or custom `onTextInput` view of
-/// the surface has the focus (registered by the surface's element): text and
-/// input methods go to [`crate::text_input::ime`] or [`crate::key_focus::ime`].
+/// The surface registers this input handler when a field or custom
+/// `onTextInput` view has focus. It routes text and input method events
+/// to `crate::text_input::ime` or `crate::key_focus::ime`.
 impl gpui::EntityInputHandler for AppView {
     fn text_for_range(
         &mut self,
@@ -1125,6 +1125,7 @@ fn initial_environment() -> Environment {
         },
         idiom,
         file_requests: true,
+        clipboard_write_result: crate::bridge::host().is_some(),
         audio: true,
         notifications: true,
         app_settings: idiom != Idiom::Desktop,

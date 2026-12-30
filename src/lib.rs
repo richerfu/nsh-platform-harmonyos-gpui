@@ -12,6 +12,7 @@
 pub const PLATFORM: &str = "harmonyos";
 mod bridge;
 mod dialog_policy;
+pub mod extensions;
 mod hap;
 mod quit_request;
 mod services;
@@ -34,12 +35,15 @@ mod beyond;
 mod canvas;
 mod chrome;
 mod clip_poly;
+mod composition;
 mod decor;
 #[cfg(feature = "dev")]
 pub mod dev;
 mod events;
 mod file_drop;
 mod geom;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod image;
 mod ime_edit;
 mod input;

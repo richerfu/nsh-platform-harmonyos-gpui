@@ -1,3 +1,7 @@
+import display from "@ohos.display";
+import { NativeTabBar, TabBarContext, TabSvgIcon } from "../core/NativeTabBar";
+import { NativeMenuButton, NativeContextMenu } from "../core/NativeMobileMenus";
+import { ExtraServices, ExtraCommand } from "../core/ExtraServices";
 import accessibility from "@ohos.accessibility";
 import { Configuration } from "@ohos.app.ability.Configuration";
 import wantConstant from "@ohos.app.ability.wantConstant";
@@ -112,7 +116,16 @@ interface PickMetaItem {
   height?: number;
 }
 
+interface MobileChange {
+  name: string;
+  value: ESObject;
+  removed: boolean;
+}
+
 interface Message {
+  extra?: ExtraCommand;
+  mobile?: string;
+  changes?: MobileChange[];
   kind: string;
   target: number;
   window: number;
@@ -171,7 +184,15 @@ interface EnvUpdatePayload {
   reduceMotion: boolean;
 }
 
+interface WindowRegions {
+  display: number;
+  offset: number[];
+  cutouts: number[][];
+  creases: number[][];
+}
+
 interface WindowMetricsPayload {
+  regions?: WindowRegions;
   windowId: number;
   titleBarTop?: number;
   titleBarRight?: number;
@@ -186,6 +207,7 @@ interface WatchedWindowState {
   onTitleButtons: (rect: window.TitleButtonRect) => void;
   onWindowEvent: (ev: window.WindowEventType) => void;
   onWindowStatus: (status: window.WindowStatusType) => void;
+  onGeometry: () => void;
 }
 
 interface PendingQuitResolver {
@@ -315,6 +337,36 @@ class Slot {
   content: FrameNode | null = null;
   builder?: BuilderNode<[VideoParams]>;
   player?: AvVideoPlayer;
+  mobile?: NativeTabBar | NativeMenuButton | NativeContextMenu;
+  private rect?: Rect;
+
+  updateMobile(session: number, id: number, name: string, changes: MobileChange[]): void {
+    if (!this.mobile) {
+      const emit = (event: string, value: ESObject): void => {
+        native.gpuiEvent(session, id, "mobile-event", JSON.stringify({ name: event, data: value }));
+      };
+      const size = (width: number, height: number): void => {
+        native.gpuiEvent(session, id, "mobile-size", JSON.stringify({ width: width, height: height }));
+      };
+      const context: TabBarContext = {
+        name: name, size: size, emit: emit,
+        valueChanged: (value: ESObject): void => emit("valueChanged", value),
+        change: (index: number): void => emit("change", index),
+        height: (height: number): void => size(0, height),
+        rasterizeSvg: (svg: string, max: number): TabSvgIcon | null => native.gpuiTabIcon(svg, max) ?? null,
+      };
+      if (name === "nsh/menu-button") {
+        this.mobile = new NativeMenuButton(this.ui, context);
+      } else if (name === "nsh/context-menu") {
+        this.mobile = new NativeContextMenu(this.ui, context);
+      } else {
+        this.mobile = new NativeTabBar(this.ui, context);
+      }
+      this.attach(this.mobile.node);
+      this.layout(this.rect);
+    }
+    this.mobile.updateProps(changes);
+  }
 
   constructor(windowId: number, root: FrameNode, ui: UIContext) {
     this.windowId = windowId;
@@ -327,7 +379,22 @@ class Slot {
     this.root.appendChild(this.clip);
   }
 
+  relayout(): void {
+    this.layout(this.rect);
+  }
+
   layout(rect?: Rect): void {
+    this.rect = rect;
+    if (this.player?.fullscreen) {
+      this.clip.commonAttribute.position({ x: 0, y: 0 }).width("100%").height("100%")
+        .zIndex(10000).visibility(Visibility.Visible);
+      this.box.commonAttribute.position({ x: 0, y: 0 }).width("100%").height("100%");
+      return;
+    }
+    this.clip.commonAttribute.zIndex(0);
+    if (rect && this.mobile && !(this.mobile instanceof NativeTabBar)) {
+      this.mobile.setSize(rect.width, rect.height);
+    }
     if (!rect) {
       this.clip.commonAttribute.visibility(Visibility.Hidden);
       return;
@@ -396,6 +463,9 @@ class Slot {
     if (!this.player) {
       return;
     }
+    if (this.player.fullscreen) {
+      this.player.onFullscreen?.(false);
+    }
     this.player.dispose();
     this.attach(null);
     this.builder?.dispose();
@@ -404,6 +474,11 @@ class Slot {
   }
 
   close(): void {
+    if (this.mobile) {
+      this.attach(null);
+      this.mobile.dispose();
+      this.mobile = undefined;
+    }
     this.clearVideo();
     this.attach(null);
     this.root.removeChild(this.clip);
@@ -655,6 +730,7 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
   private windows: WindowManager = WindowManager.getInstance();
   private slots: Map<number, Slot> = new Map();
   private web?: WebViewsDriver;
+  private extras?: ExtraServices;
   private speech?: SpeechDriver;
   private share?: ShareDriver;
   private tray?: TrayDriver;
@@ -731,6 +807,7 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
     };
     this.tray = new NativeTray(context.abilityContext, trayHost);
     this.speech = new NativeSpeech(context.abilityContext);
+    this.extras = new ExtraServices(context.abilityContext);
     this.session = native.gpuiConnect(
       (raw: string): void => {
         if (this.session === 0) {
@@ -745,7 +822,9 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
       },
       this.speech !== undefined && getPlatformProviders().speech.isAvailable(),
       this.web !== undefined,
+      this.extras.capabilities(),
     );
+    this.extras.connect(this.session);
     const devUrl = AppStorage.get<string>("nsh.devUrl");
     if (typeof devUrl === "string" && devUrl.length > 0) {
       this.onDevUrl(devUrl);
@@ -829,6 +908,7 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
     } catch {}
     this.unwatchAllWindows();
     native.gpuiDisconnect(this.session);
+    this.extras?.close();
     this.session = 0;
     this.speech?.close();
     this.share?.close();
@@ -944,6 +1024,36 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
     }
   }
 
+  private reportRegions(windowId: number, win: window.Window): void {
+    try {
+      const props = win.getWindowProperties();
+      const rect = props.windowRect;
+      const ui = win.getUIContext();
+      const regions: WindowRegions = {
+        display: props.displayId ?? display.getDefaultDisplaySync().id,
+        offset: [ui.px2vp(rect.left), ui.px2vp(rect.top)],
+        cutouts: [],
+        creases: [],
+      };
+      const area = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      for (const r of [area.topRect, area.bottomRect, area.leftRect, area.rightRect]) {
+        if (r.width > 0 && r.height > 0) {
+          regions.cutouts.push([ui.px2vp(r.left), ui.px2vp(r.top), ui.px2vp(r.width), ui.px2vp(r.height)]);
+        }
+      }
+      try {
+        const fold = display.getCurrentFoldCreaseRegion();
+        if (fold && fold.displayId === props.displayId) {
+          for (const r of fold.creaseRects) {
+            regions.creases.push([ui.px2vp(r.left - rect.left), ui.px2vp(r.top - rect.top),
+              ui.px2vp(r.width), ui.px2vp(r.height)]);
+          }
+        }
+      } catch {}
+      this.emitWindowMetrics(windowId, { windowId: windowId, regions: regions });
+    } catch {}
+  }
+
   private watchWindow(windowId: number): void {
     if (this.watchedWindows.has(windowId)) {
       const existing = this.watchedWindows.get(windowId);
@@ -999,7 +1109,13 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
     try {
       defaultLimits = win.getWindowLimits();
     } catch {}
+    const onGeometry = (): void => this.reportRegions(windowId, win);
+    try { win.on("avoidAreaChange", onGeometry); } catch {}
+    try { win.on("windowRectChange", onGeometry); } catch {}
+    try { display.on("foldStatusChange", onGeometry); } catch {}
+    onGeometry();
     this.watchedWindows.set(windowId, {
+      onGeometry,
       win,
       defaultLimits,
       onTitleButtons,
@@ -1015,6 +1131,9 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
       return;
     }
     this.watchedWindows.delete(windowId);
+    try { entry.win.off("avoidAreaChange", entry.onGeometry); } catch {}
+    try { entry.win.off("windowRectChange", entry.onGeometry); } catch {}
+    try { display.off("foldStatusChange", entry.onGeometry); } catch {}
     try {
       entry.win.off("windowTitleButtonRectChange", entry.onTitleButtons);
     } catch {}
@@ -1488,6 +1607,10 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
   private dispatch(msg: Message): void {
     const id = msg.target;
     try {
+      if (msg.kind === "extra" && msg.extra) {
+        this.extras?.dispatch(msg.extra, this.getUIContext());
+        return;
+      }
       if (msg.kind === "windows") {
         const ids = this.windows.getAllWindowIds();
         native.gpuiWindows(this.session, ids);
@@ -1634,6 +1757,8 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
         this.slots.delete(id);
       } else if (msg.kind === "clear") {
         this.web?.remove([id], this);
+      } else if (msg.mobile) {
+        this.slots.get(id)?.updateMobile(this.session, id, msg.mobile, msg.changes ?? []);
       } else if (msg.settings) {
         if (msg.recreate) {
           this.web?.remove([id], this);
@@ -1644,6 +1769,8 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
         this.web?.update([], [msg.command], this);
       } else if (msg.schemeResponse) {
         this.web?.schemeResponse(id, msg.schemeResponse);
+      } else if (msg.kind === "exit-video") {
+        this.slots.get(id)?.player?.onFullscreen?.(false);
       } else if (msg.video) {
         this.slots.get(id)?.video(
           id,
@@ -1651,6 +1778,25 @@ export class NativeHost extends AsyncPluginBase implements NshWebContext {
           this.getContext().abilityContext,
           (phase: string, data: Reply): void => this.emit(id, phase, data),
         );
+        const videoSlot = this.slots.get(id);
+        const player = videoSlot?.player;
+        if (videoSlot && player) {
+          player.onFullscreen = (active: boolean): void => {
+            if (active) {
+              this.slots.forEach((other: Slot): void => {
+                if (other !== videoSlot && other.player?.fullscreen) {
+                  other.player.onFullscreen?.(false);
+                }
+              });
+            }
+            player.fullscreen = active;
+            videoSlot.relayout();
+            native.gpuiEvent(this.session, id, "video-fullscreen", JSON.stringify({ active: active }));
+          };
+          if (player.fullscreen && !msg.video.controls) {
+            player.onFullscreen(false);
+          }
+        }
       } else if (msg.kind === "seek") {
         this.slots.get(id)?.player?.seekTo(msg.seconds ?? 0);
       }

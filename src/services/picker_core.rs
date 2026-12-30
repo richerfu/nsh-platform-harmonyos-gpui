@@ -308,3 +308,15 @@ pub(crate) fn read_picked_images(
         .collect();
     nsh_core::picker::finish(request, raw)
 }
+
+#[cfg(target_env = "ohos")]
+impl PickedHandle {
+    #[cfg(feature = "camera")]
+    pub(crate) fn into_file(self) -> std::fs::File {
+        self.descriptor.into()
+    }
+    #[cfg(feature = "photos")]
+    pub(crate) fn into_parts(self) -> (std::os::fd::OwnedFd, String) {
+        (self.descriptor, self.name)
+    }
+}

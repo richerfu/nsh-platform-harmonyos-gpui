@@ -596,6 +596,12 @@ impl Surface {
         let env = self.environment.get();
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
+        #[cfg(feature = "share")]
+        {
+            config.context = config
+                .context
+                .with(crate::services::session::EngineOwner(self.key));
+        }
         // A test session's app: the test's storage, network and trace.
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {

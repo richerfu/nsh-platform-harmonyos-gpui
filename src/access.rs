@@ -81,12 +81,10 @@
 //! assistive technology asked the window for its tree (on Windows any UI
 //! Automation client does, on Linux the AT-SPI bus being enabled does).
 //!
-//! **Limits** (AccessKit 0.24, as GPUI Fast 0.1.14 uses it). The adapters
-//! pass on only some actions: `Click`, `Focus`, `SetValue` and
-//! `ScrollIntoView` everywhere, `Increment` / `Decrement` on macOS,
-//! `Expand` / `Collapse` on Windows. Custom actions, `ShowContextMenu` and
-//! the scroll actions are in the nodes but no adapter calls them yet (a
-//! range's `SetValue` steps it with `increment` / `decrement`, as the
+//! The OHOS adapter forwards clicks but has no binding for AccessKit
+//! custom actions. Expose labeled action buttons as accessible siblings
+//! so a reader can invoke them even on controls that flatten their children.
+//! (A range's `SetValue` steps it with `increment` / `decrement`, as the
 //! Windows backend does). The focus proxy reports a focus only while the
 //! app view's focus handle is focused, and a host that also tracks that
 //! handle on an element of its own makes GPUI report two focused nodes (a
@@ -621,6 +619,29 @@ struct Entry {
     view: NodeId,
     node: Node,
     actions: Vec<Action>,
+    shortcut: Option<Shortcut>,
+}
+
+/// Fallbacks for actions accesskit_ohos_pre cannot send directly.
+#[derive(Clone, Copy, Hash)]
+enum Shortcut {
+    Custom(i32),
+    Standard(Action),
+    Edit(Edit),
+}
+
+#[derive(Clone, Copy, Hash)]
+pub(crate) enum Edit {
+    Copy,
+    Cut,
+    Paste,
+}
+
+struct Listener {
+    node: accesskit::NodeId,
+    view: NodeId,
+    actions: Vec<Action>,
+    shortcut: Option<Shortcut>,
 }
 
 /// Per-frame overlay produced by [`Built::plan_adopt`] so a cached [`Built`]
@@ -761,6 +782,7 @@ struct Walk<'a> {
     scale: f32,
     field: &'a dyn Fn(&NshView) -> Option<FieldValue>,
     out: Built,
+    chinese: bool,
 }
 
 /// Builds the nodes of the views of `root` (the surface's root view, drawn
@@ -777,6 +799,8 @@ pub(crate) fn build(
         scale,
         field,
         out: Built::default(),
+        chinese: Surface::by_key(key)
+            .is_some_and(|s| s.environment.get().locale.as_str().starts_with("zh")),
     };
     let (m, live) = {
         let s = root.state();
@@ -854,15 +878,86 @@ fn walk(
                 node.set_children(sub);
             }
             let id = node_id(w.key, s.id);
+            kids.push(id);
+            if !node.is_disabled() {
+                action_buttons(w, &s, &node, field.as_ref(), kids);
+            }
             w.out.push(Entry {
                 id,
                 view: s.id,
                 node,
                 actions,
+                shortcut: None,
             });
-            kids.push(id);
         }
     });
+}
+
+fn action_buttons(
+    w: &mut Walk<'_>,
+    state: &ViewState,
+    source: &Node,
+    field: Option<&FieldValue>,
+    kids: &mut Vec<accesskit::NodeId>,
+) {
+    let zh = w.chinese;
+    let mut add = |shortcut: Shortcut, label: &str| {
+        let mut hash = std::hash::DefaultHasher::new();
+        ("nsh-action", w.key, state.id, shortcut).hash(&mut hash);
+        let id = accesskit::NodeId(hash.finish());
+        let mut node = Node::new(Role::Button);
+        node.set_label(label);
+        node.add_action(Action::Click);
+        if let Some(rect) = source.bounds() {
+            node.set_bounds(rect);
+        }
+        w.out.push(Entry {
+            id,
+            view: state.id,
+            node,
+            actions: vec![Action::Click],
+            shortcut: Some(shortcut),
+        });
+        kids.push(id);
+    };
+    for custom in source.custom_actions() {
+        add(Shortcut::Custom(custom.id), &custom.description);
+    }
+    for (action, name, en, cn) in [
+        (Action::ShowContextMenu, "longpress", "Long press", "长按"),
+        (Action::Increment, "increment", "Increase", "增加"),
+        (Action::Decrement, "decrement", "Decrease", "减少"),
+        (Action::Expand, "expand", "Expand", "展开"),
+        (Action::Collapse, "collapse", "Collapse", "收起"),
+    ] {
+        if source.supports_action(action) {
+            let label = state
+                .props
+                .accessibility
+                .actions
+                .iter()
+                .find(|a| &*a.name == name)
+                .and_then(|a| a.label.as_deref());
+            add(
+                Shortcut::Standard(action),
+                label.unwrap_or(if zh { cn } else { en }),
+            );
+        }
+    }
+    if let Some(field) = field {
+        if !field.password {
+            add(Shortcut::Edit(Edit::Copy), if zh { "复制" } else { "Copy" });
+            if !field.read_only {
+                add(Shortcut::Edit(Edit::Cut), if zh { "剪切" } else { "Cut" });
+            }
+        }
+        if !field.read_only {
+            add(
+                Shortcut::Edit(Edit::Paste),
+                if zh { "粘贴" } else { "Paste" },
+            );
+        }
+    }
 }
 
 /// The nodes of canvas `canvas`'s drawing ([`nsh_core::canvas::CanvasNode`])
@@ -916,6 +1011,7 @@ fn canvas_nodes(
             view: canvas,
             node,
             actions: Vec::new(),
+            shortcut: None,
         });
         kids.push(id);
     }
@@ -953,7 +1049,7 @@ struct State {
     /// arena: taken by the paint that follows).
     proxy: Option<AnyElement>,
     /// The listeners to register as the surface paints.
-    listeners: Vec<(accesskit::NodeId, NodeId, Vec<Action>)>,
+    listeners: Vec<Listener>,
     /// The last announcement and its sequence number.
     announcement: Option<(u64, String)>,
 }
@@ -1266,7 +1362,7 @@ fn attach(
     proxied: Option<(NodeId, Vec<Action>)>,
     announcement: Option<(u64, String)>,
     builder: &mut impl Subtree,
-) -> Vec<(accesskit::NodeId, NodeId, Vec<Action>)> {
+) -> Vec<Listener> {
     let prepainted = builder.parent_node().children().to_vec();
     let overlay = built.plan_adopt(
         &prepainted,
@@ -1277,7 +1373,12 @@ fn attach(
         if !skipped.is_empty() && skipped.contains(&e.id) {
             continue;
         }
-        listeners.push((e.id, e.view, e.actions.clone()));
+        listeners.push(Listener {
+            node: e.id,
+            view: e.view,
+            actions: e.actions.clone(),
+            shortcut: e.shortcut,
+        });
         if let Some((pid, children)) = &overlay.replaced_parent
             && *pid == e.id
         {
@@ -1289,7 +1390,12 @@ fn attach(
         }
     }
     if let (Some(id), Some((view, actions))) = (overlay.proxy, proxied) {
-        listeners.push((id, view, actions));
+        listeners.push(Listener {
+            node: id,
+            view,
+            actions,
+            shortcut: None,
+        });
     }
     let mut top = overlay.top;
     if let Some((sequence, text)) = announcement {
@@ -1318,14 +1424,36 @@ pub(crate) fn paint(surface: &Surface, window: &mut Window, cx: &mut App) {
     }
     let key = surface.key();
     let root = crate::window::entered(surface);
-    for (node, view, actions) in listeners {
+    for Listener {
+        node,
+        view,
+        actions,
+        shortcut,
+    } in listeners
+    {
         for action in actions {
             window.on_a11y_action(node, action, move |data, window, cx| {
                 if let Some(surface) = Surface::by_key(key)
                     && let Some(view) = surface.view(view)
                 {
                     let _in = crate::window::enter(&surface, root);
-                    perform(&surface, &view, action, data, window.scale_factor());
+                    let scale = window.scale_factor();
+                    match shortcut {
+                        None => perform(&surface, &view, action, data, scale),
+                        Some(Shortcut::Standard(action)) => {
+                            perform(&surface, &view, action, None, scale)
+                        }
+                        Some(Shortcut::Custom(id)) => perform(
+                            &surface,
+                            &view,
+                            Action::CustomAction,
+                            Some(&ActionData::CustomAction(id)),
+                            scale,
+                        ),
+                        Some(Shortcut::Edit(edit)) => {
+                            crate::text_input::accessible_edit(&surface, &view, edit)
+                        }
+                    }
                 }
                 crate::rt::flush(cx);
             });

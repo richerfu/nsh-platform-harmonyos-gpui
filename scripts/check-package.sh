@@ -20,6 +20,9 @@ for app in counter counter-rust; do
   test -s "$entry/src/main/cpp/types/libnsh_platform_harmonyos_gpui/Index.d.ts"
   test -s "$raw/nsh-launch.json"
   grep -Fq '"api-26"' "$runner/Cargo.toml"
+  grep -Fq '[patch.crates-io.cap-primitives]' "$runner/Cargo.toml"
+  test -f "$runner/ohos-patches/cap-primitives/src/rustix/linux/fs/mod.rs"
+  grep -Fq 'function nshRunUiTask' "$entry/src/main/cpp/types/libnsh_platform_harmonyos_gpui/Index.d.ts"
   if [[ "$app" == counter-rust ]]; then
     test -s "$sample/$app/.nsh/rust-describe/rust-app/Cargo.toml"
     grep -F 'rust_app::root' "$runner/lib.rs"
@@ -28,5 +31,8 @@ for app in counter counter-rust; do
     grep -F 'backend::launch(app, None)' "$runner/lib.rs"
     test -s "$raw/app.json"
     test -s "$raw/bundle.js"
+    # A cdylib can link successfully with unresolved EGL symbols but fail to load.
+    "$OHOS_NDK_HOME/native/llvm/bin/llvm-readelf" -d "$entry/libs/arm64-v8a/libnsh_platform_harmonyos_gpui.so" > "$runner/needed.txt"
+    grep -Fq '[libEGL.so]' "$runner/needed.txt"
   fi
 done

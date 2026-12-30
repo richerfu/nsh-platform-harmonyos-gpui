@@ -416,9 +416,19 @@ impl Mounter {
                     crate::navigation::nav_shader(surface, view, shader.clone());
                 }
             }
-            // GPU views draw nothing on this backend yet
-            // (`docs/dev/gpu-views.md`).
-            MountItem::GpuView { .. } => {}
+            MountItem::GpuView { id, source } => {
+                #[cfg(feature = "gpu")]
+                if let Some(view) = self.get(*id) {
+                    view.state_mut().gpu = source
+                        .as_ref()
+                        .and_then(|src| crate::gpu::GpuItem::new(surface, *id, src.clone()));
+                    view.changed();
+                }
+                #[cfg(not(feature = "gpu"))]
+                if source.is_some() {
+                    log::warn!("GpuView {id} requires the gpu feature");
+                }
+            }
             MountItem::Shader { id, layer } => {
                 if let Some(view) = &self.get(*id) {
                     crate::shader::set(surface, view, layer.clone());

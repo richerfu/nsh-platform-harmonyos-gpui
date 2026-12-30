@@ -283,6 +283,7 @@ mod speech_registry;
 #[path = "../src/web_evaluation.rs"]
 mod web_evaluation;
 
+#[allow(dead_code)]
 #[path = "../src/services/executor.rs"]
 mod executor;
 
@@ -987,3 +988,20 @@ fn dialog_input_reversed_selection_and_partial_preedit_backspace() {
     assert_eq!(state.value, "helloA😀");
     assert_eq!(state.marked_utf16(), Some(5..8));
 }
+
+#[allow(dead_code)]
+#[path = "../src/services/camera/core.rs"]
+mod camera_core;
+#[path = "../src/composition.rs"]
+mod composition;
+#[allow(dead_code)]
+#[path = "../src/extensions/core.rs"]
+pub mod extension_core;
+#[path = "../src/services/location/core.rs"]
+mod location_core;
+#[path = "../src/services/photos/core.rs"]
+mod photos_core;
+#[path = "../src/services/push/core.rs"]
+mod push_core;
+#[path = "../src/services/share/registry.rs"]
+mod share_registry;

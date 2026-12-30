@@ -87,6 +87,9 @@ pub(crate) fn dispatch_back(
 }
 
 fn handle_back_on_main() -> bool {
+    if crate::bridge::exit_fullscreen_video() {
+        return true;
+    }
     let surfaces = crate::surface::Surface::all_live();
     let mut foreground = Vec::new();
     let mut fallback = Vec::new();
@@ -149,8 +152,11 @@ fn run(
     options.attach(app.clone());
     app.register_plugin(crate::bridge::NativePlugin)?;
     let assets = RawFileAssets::from_app(app.clone());
-    let platform = gpui::try_current_platform(app.clone(), Default::default())?;
-    // Register after `try_current_platform` so NSH's back handler supersedes
+    let gpui::PlatformServices {
+        platform, fonts, ..
+    } = gpui::PlatformServices::try_new(app.clone(), Default::default())?;
+    crate::text::set_font_catalog(fonts);
+    // Register after platform creation so NSH's back handler supersedes
     // gpui-ohos's default empty back-handler interceptor.
     app.on_back_press_intercept(move || {
         if MAIN_THREAD

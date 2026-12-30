@@ -747,6 +747,27 @@ pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldVal
     })
 }
 
+/// Recheck permissions when invoked, because the field may have changed
+/// after the screen reader received its tree.
+pub(crate) fn accessible_edit(surface: &Rc<Surface>, view: &NshView, edit: crate::access::Edit) {
+    use crate::access::Edit;
+    let Some(input) = input_of(view) else { return };
+    let editable = input.config.borrow().editable;
+    match edit {
+        Edit::Copy => {
+            copy(&input, input.secure());
+        }
+        Edit::Cut if editable => {
+            cut(surface, view, &input, input.secure());
+        }
+        Edit::Paste if editable => {
+            set_focus(surface, Some(view));
+            paste(surface, view);
+        }
+        _ => {}
+    }
+}
+
 /// Replaces the field's text as typing it would (an assistive
 /// technology's set value): `maxLength` applies and the change is
 /// reported. False when it cannot (read-only).
