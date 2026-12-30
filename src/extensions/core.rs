@@ -49,8 +49,8 @@ impl fmt::Display for ExtensionError {
 
 impl std::error::Error for ExtensionError {}
 
-/// A HarmonyOS `Want` passed to [`crate::ability::start_for_result`] or
-/// delivered to [`crate::ability::on_want`] / [`crate::launch_want`].
+/// A HarmonyOS `Want` passed to [`crate::extensions::ability::start_for_result`] or
+/// delivered to [`crate::extensions::ability::on_want`] / [`crate::extensions::launch_want`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Want {
@@ -87,7 +87,7 @@ pub struct Want {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AbilityResult {
-    /// Result code returned by the started Ability (`0` is [`crate::ability::RESULT_OK`]).
+    /// Result code returned by the started Ability (`0` is [`crate::extensions::ability::RESULT_OK`]).
     #[serde(rename = "resultCode", default)]
     pub result_code: i32,
     /// Optional result `Want` carrying returned parameters or URI.
@@ -95,7 +95,7 @@ pub struct AbilityResult {
     pub want: Option<Want>,
 }
 
-/// Why [`crate::ability::start_for_result`] could not start or complete.
+/// Why [`crate::extensions::ability::start_for_result`] could not start or complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AbilityError {
@@ -298,8 +298,8 @@ impl WantHub {
     }
 }
 
-/// Subscription handle returned by [`crate::on_ability_want`]. Dropping it
-/// unregisters the observer; call [`Self::detach`] to keep it active for the
+/// Subscription handle returned by [`crate::extensions::on_ability_want`]. Dropping it
+/// unregisters the observer. Call [`Self::detach`] to keep it active for the
 /// lifetime of the process (the usual choice inside `#[native_module]`).
 pub struct WantObserverGuard {
     unsubscribe: Option<Box<dyn FnOnce() + Send>>,

@@ -7,10 +7,9 @@
 //! failed hot updates and the reload key all go into one channel, which a
 //! foreground task of the view drains in order: handling them loads apps
 //! and redraws the view, which needs the GPUI app, not available where
-//! they come from. The session's state lives in the view
-//! ([`AppView::dev`]); the status line and the error overlay are GPUI
-//! elements over the surface ([`wrap`]), drawn above the whole app,
-//! modals included.
+//! they come from. The view stores session state in `AppView::dev`.
+//! The `wrap` function draws the status line and error overlay above
+//! the entire app, including modals.
 //!
 //! A build after the first does not interrupt the app: the client keeps it
 //! and the host shows a small "Update ready · Reload" button at the top

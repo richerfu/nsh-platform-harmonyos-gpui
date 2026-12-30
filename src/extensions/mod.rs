@@ -1,6 +1,6 @@
 //! Public extension points for HarmonyOS `nshm` crates and app Rust code.
 //!
-//! Pure protocol, table, and image-planning logic lives in [`core`] so host
+//! Pure protocol, table, and image-planning logic lives in `core` so host
 //! tests can exercise it without OHOS bindings.
 
 mod core;
@@ -446,7 +446,7 @@ mod ohos {
     }
 
     /// Owned-buffer counterpart of [`prepare_image_bytes`], avoiding a copy on
-    /// the [`Encoding::Keep`] passthrough path.
+    /// the `Encoding::Keep` passthrough path.
     pub(crate) fn prepare_image_owned(
         bytes: Vec<u8>,
         name: &str,
