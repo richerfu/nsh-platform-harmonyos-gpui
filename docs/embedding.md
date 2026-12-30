@@ -37,6 +37,12 @@ fn start(
 Use `AppSource::Bundle` with the JS runtime for a packaged TSX app.
 With the `dev` feature, `AppSource::DevServer` accepts a WebSocket URL.
 
+For native modules, [`extensions`](../src/extensions/mod.rs) exposes the
+launch Want, a subscription to later Wants and `ability::start_for_result`.
+Keep the observer guard alive for the duration of the subscription.
+Use `run_on_ui_thread` to access the Ability context or an ArkTS module.
+Return owned data from the closure so N-API handles stay on the UI thread.
+
 ## Add a view to a running GPUI application
 
 Use `open_app_window(source, options, cx)` for a separate window and
@@ -83,10 +89,16 @@ declarations, library and ArkTS host from the same build together.
 
 ## Supply your own platform services
 
+For a generated project, configure [ArkTS providers](../README.md#extra-services-and-arkts-providers)
+in `nsh.json`. To inject a Files, Statusbar, Account or Updater provider,
+select a base HAR with a provider constructor and supply its HMS companion
+or a custom exported instance. Files and Statusbar also supply defaults
+for trash and tray. Omit HMS companions for OpenHarmony.
+
 In a custom entry module, call
 `registerPlatformProviders(providers: NshPlatformProviders)` before
-creating the native host. Supply any of `share`, `speech`, `trash` and
-`tray`. The remaining services keep their generated defaults.
+creating the native host. Supply any of `share`, `speech`, `trash`,
+`tray` and `push`. The remaining services keep their generated defaults.
 `getPlatformProviders()` returns the resolved set. OpenHarmony builds use
 the fallback providers for unavailable HMS services. See the
 [provider interfaces](../template/entry/src/main/ets/providers/PlatformProviderTypes.ets)

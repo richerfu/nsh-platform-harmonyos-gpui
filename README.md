@@ -60,7 +60,7 @@ dependencies.
 | --- | --- |
 | `-o, --out DIR` | Choose an empty or previously generated project directory. Defaults to `.nsh/out/harmonyos-gpui/` for `package` and `.nsh/harmonyos-gpui/project/` for `run`, `dev` and `test`. |
 | `--runtime-os` | Choose `harmonyos` (default) or `openharmony`. |
-| `--api` | Choose a minimum API of `20`, `23` or `26`. The default, `26`, enables the GPUI `api-26` feature. |
+| `--api` | Choose a minimum API of `20`, `23` or `26`. The default is `26`. The project and Rust backend use the same API level. |
 | `--arch` | Choose `arm64`, `armv7a` or `x86_64`. `package` defaults to `arm64`. Device commands detect the device ABI. |
 | `--device ID` | Select a target from `hdc list targets` when multiple devices are connected. |
 | `--port PORT` | Set the `dev` server port. The CLI looks for a free port starting at 8790. |
@@ -107,6 +107,29 @@ Network requests follow system proxy settings. HarmonyOS uses native providers f
 tray items and speech recognition. `--runtime-os openharmony` selects fallback providers and omits HMS
 imports. The CLI can sign an OpenHarmony HAP with the SDK's debug keys when the project has no signature.
 
+### Extra services and ArkTS providers
+
+The CLI reads the `speech`, `location`, `camera`, `photos`, `share` and `push` features of `nsh-extra`
+from the target's Cargo graph. Declare the required permissions and HARs in `nsh.json` or your
+crate's `package.metadata.nsh.harmonyos`. Permissions accept short names, `when` and localized
+`reason` values. This `nsh.json` fragment uses a local Files plugin and its HMS companion.
+
+```json
+{
+  "harmonyos": {
+    "dependencies": {
+      "@ohos-rs/ability-plugin-files": "file:./plugins/files",
+      "@ohos-rs/ability-plugin-files-hms": "file:./plugins/files-hms"
+    }
+  }
+}
+```
+
+- `files`, `statusbar`, `account` and `updater` support constructor injection. Supply a base HAR that accepts a provider. The default template remains compatible with beta.12.
+- For a custom implementation, keep the base HAR, declare the implementation in `dependencies` and select an exported instance in `harmonyos.providers`, for example `{"files":"@demo/providers#files"}`. Omit `#name` for the default export. Files and Statusbar instances also serve NSH trash and tray. Remove the `-hms` companions on OpenHarmony.
+- `harmonyos.provider` selects a group of NSH services. Override individual `share`, `trash`, `speech`, `tray` and `push` slots in `harmonyos.providers`. See [PlatformProviderTypes.ets](template/entry/src/main/ets/providers/PlatformProviderTypes.ets).
+- Local HAR directories can reference sibling packages with `workspace:*`. The generator resolves these against the entry dependencies in the staged copy. NSH 0.11.0 may warn about the `harmonyos` key. The platform CLI reads it separately.
+
 ## Signing for HarmonyOS phones
 
 Use the same output directory for packaging, signing and installation. From the repository root, run
@@ -118,7 +141,11 @@ nsh package examples/counter --target harmonyos-gpui --debug --no-hap --out "$pr
 
 Open that project in DevEco Studio. Under **File → Project Structure → Signing Configs**, configure a
 debug signature for the `id` in [nsh.json](examples/counter/nsh.json). Regeneration keeps the signing
-configuration. Run the following command to build and install the signed HAP.
+configuration. If the project uses `.sign/sign-config.json5`, set `DEVECO_STUDIO_HOME` to the
+DevEco Studio 26.0.1+ installation used for signing. This file takes precedence over a matching
+name in `build-profile.json5`. The CLI preserves the reference and leaves signing material in place.
+
+Run the following command to build and install the signed HAP.
 
 ```sh
 nsh run examples/counter --target harmonyos-gpui --out "$project"
@@ -154,7 +181,7 @@ See [Architecture](docs/architecture.md), [Embedding](docs/embedding.md) and the
 
 The renderer follows `nsh-platform-gpui` 0.11.0. Packaging and system services follow
 [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos).
-This checkout pins [gpui-ohos](https://github.com/ohos-rs/gpui-ohos/commit/e175e52de691d6aa59c88191decb8405a752755e)
+This checkout pins [gpui-ohos](https://github.com/ohos-rs/gpui-ohos/commit/7bf286ddff725b796417e00bf6ef37660c4fdf12)
 for GPUI Fast 0.1.23. Neither upstream checkout is required. See [NOTICE](NOTICE).
 
 ## Development

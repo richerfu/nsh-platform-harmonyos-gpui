@@ -50,7 +50,7 @@ nsh run examples/counter-rust --target harmonyos-gpui
 | --- | --- |
 | `-o, --out DIR` | 指定空目录或本工具生成的工程目录。`package` 默认写入 `.nsh/out/harmonyos-gpui/`，`run`、`dev` 和 `test` 默认共用 `.nsh/harmonyos-gpui/project/`。 |
 | `--runtime-os` | 选择 `harmonyos`（默认）或 `openharmony`。 |
-| `--api` | 最低 API 可选 `20`、`23` 或 `26`。默认使用 `26`，启用 GPUI 的 `api-26` 特性。 |
+| `--api` | 最低 API 可选 `20`、`23` 或 `26`。默认使用 `26`。工程和 Rust 后端会选择对应的 GPUI API 特性。 |
 | `--arch` | 可选 `arm64`、`armv7a` 或 `x86_64`。`package` 默认使用 `arm64`，设备命令自动检测设备 ABI。 |
 | `--device ID` | 连接多台设备时，从 `hdc list targets` 的输出中选择设备。 |
 | `--port PORT` | 设置 `dev` 服务端口，默认从 8790 开始查找空闲端口。 |
@@ -93,6 +93,28 @@ Rust 应用在 [`nsh.json`](examples/counter-rust/nsh.json) 中用 `rust` 指定
 网络请求遵循系统代理设置。HarmonyOS 使用原生服务提供分享、回收站、托盘和语音识别能力。
 `--runtime-os openharmony` 会选用后备实现并移除 HMS 导入。OpenHarmony 工程没有签名时，CLI 可使用 SDK 提供的调试密钥签名。
 
+### 扩展服务和 ArkTS Provider
+
+CLI 从目标平台的 Cargo 依赖图读取 `nsh-extra` 的 `speech`、`location`、`camera`、`photos`、`share` 和 `push` 特性。
+在应用的 `nsh.json` 或 crate 的 `package.metadata.nsh.harmonyos` 中声明需要的权限和 HAR。
+权限支持简写、`when` 和多语言 `reason`。下面的配置在 `nsh.json` 中使用本地文件插件和 HMS 实现。
+
+```json
+{
+  "harmonyos": {
+    "dependencies": {
+      "@ohos-rs/ability-plugin-files": "file:./plugins/files",
+      "@ohos-rs/ability-plugin-files-hms": "file:./plugins/files-hms"
+    }
+  }
+}
+```
+
+- `files`、`statusbar`、`account`、`updater` 支持上游的构造函数注入。需提供支持 Provider 构造参数的基础 HAR。默认模板兼容 beta.12。
+- 使用自定义实现时保留基础 HAR，在 `dependencies` 中声明实现包，在 `harmonyos.providers` 中指定实例，例如 `{"files":"@demo/providers#files"}`。省略 `#导出名` 时读取默认导出。`files` 和 `statusbar` 的实例也供 NSH 回收站和托盘使用。OpenHarmony 工程请移除 `-hms` 伴生包。
+- `harmonyos.provider` 可指定一整组 NSH 服务。`harmonyos.providers` 中的 `share`、`trash`、`speech`、`tray`、`push` 可分别覆盖服务。接口见 [PlatformProviderTypes.ets](template/entry/src/main/ets/providers/PlatformProviderTypes.ets)。
+- 本地 HAR 目录中的 `workspace:*` 会按入口模块依赖解析。生成器在工程副本上处理依赖，保留原始目录。NSH 0.11.0 可能提示 `harmonyos` 是未知字段，平台 CLI 会单独读取此配置。
+
 ## HarmonyOS 手机签名
 
 打包、签名和安装使用同一个输出目录。在仓库根目录生成工程。
@@ -103,7 +125,10 @@ nsh package examples/counter --target harmonyos-gpui --debug --no-hap --out "$pr
 ```
 
 在 DevEco Studio 中打开该工程，进入 **File → Project Structure → Signing Configs**，为 [nsh.json](examples/counter/nsh.json) 中的 `id` 配置调试签名。
-再次生成工程时会保留签名配置。用以下命令构建并安装已签名的 HAP。
+再次生成工程时会保留签名配置。若使用 `.sign/sign-config.json5`，请将 `DEVECO_STUDIO_HOME` 指向签名时使用的 DevEco Studio 26.0.1 或更新版本。
+同名配置优先读取 `.sign/sign-config.json5`，签名材料保留在原文件里。
+
+用以下命令构建并安装已签名的 HAP。
 
 ```sh
 nsh run examples/counter --target harmonyos-gpui --out "$project"
@@ -131,7 +156,7 @@ GPUI 绘制 NSH 视图树并处理输入。[NativeHost](template/entry/src/main/
 ## 跟进 NSH
 
 渲染实现跟随 `nsh-platform-gpui` 0.11.0。打包和系统服务参考 [nsh-platform-harmonyos](https://github.com/huacnlee/nsh-platform-harmonyos)。
-为匹配 GPUI Fast 0.1.23，当前固定使用 [gpui-ohos 的指定提交](https://github.com/ohos-rs/gpui-ohos/commit/e175e52de691d6aa59c88191decb8405a752755e)。
+为匹配 GPUI Fast 0.1.23，当前固定使用 [gpui-ohos 的指定提交](https://github.com/ohos-rs/gpui-ohos/commit/7bf286ddff725b796417e00bf6ef37660c4fdf12)。
 构建时无需在本地检出两个上游仓库。来源及修改说明见 [NOTICE](NOTICE)。
 
 ## 开发
