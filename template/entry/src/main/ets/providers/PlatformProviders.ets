@@ -1,9 +1,15 @@
+import { HmsPushProvider } from "./HmsPushProvider";
 import { HmsShareProvider } from "./HmsShareProvider";
 import { HmsSpeechProvider } from "./HmsSpeechProvider";
 import { HmsTrashProvider } from "./HmsTrashProvider";
 import { HmsTrayProvider } from "./HmsTrayProvider";
 import {
   NshPlatformProviders,
+  NshPushForegroundPresentation,
+  NshPushListener,
+  NshPushMessage,
+  NshPushProvider,
+  NshShareAnchor,
   NshShareProvider,
   NshShareRequest,
   NshShareResult,
@@ -27,6 +33,7 @@ import {
   NshTrayQuickOperation,
   NshTraySubMenuItem,
   ResolvedPlatformProviders,
+  UnsupportedPushProvider,
   UnsupportedShareProvider,
   UnsupportedSpeechProvider,
   UnsupportedTrashProvider,
@@ -36,6 +43,11 @@ import {
 
 export {
   NshPlatformProviders,
+  NshPushForegroundPresentation,
+  NshPushListener,
+  NshPushMessage,
+  NshPushProvider,
+  NshShareAnchor,
   NshShareProvider,
   NshShareRequest,
   NshShareResult,
@@ -59,6 +71,7 @@ export {
   NshTrayQuickOperation,
   NshTraySubMenuItem,
   ResolvedPlatformProviders,
+  UnsupportedPushProvider,
   UnsupportedShareProvider,
   UnsupportedSpeechProvider,
   UnsupportedTrashProvider,
@@ -71,6 +84,7 @@ const defaultProviders: ResolvedPlatformProviders = {
   trash: new HmsTrashProvider(),
   speech: new HmsSpeechProvider(),
   tray: new HmsTrayProvider(),
+  push: new HmsPushProvider(),
 };
 
 const customProviders: NshPlatformProviders = {};
@@ -88,6 +102,9 @@ export function registerPlatformProviders(providers: NshPlatformProviders): void
   if (providers.tray !== undefined) {
     customProviders.tray = providers.tray;
   }
+  if (providers.push !== undefined) {
+    customProviders.push = providers.push;
+  }
 }
 
 export function getPlatformProviders(): ResolvedPlatformProviders {
@@ -96,5 +113,16 @@ export function getPlatformProviders(): ResolvedPlatformProviders {
     trash: customProviders.trash ?? defaultProviders.trash,
     speech: customProviders.speech ?? defaultProviders.speech,
     tray: customProviders.tray ?? defaultProviders.tray,
+    push: customProviders.push ?? defaultProviders.push,
   };
+}
+
+// Explicit app or crate registrations retain precedence over Ability defaults.
+export function setAbilityProviderDefaults(trash?: NshTrashProvider, tray?: NshTrayProvider): void {
+  if (trash !== undefined) {
+    defaultProviders.trash = trash;
+  }
+  if (tray !== undefined) {
+    defaultProviders.tray = tray;
+  }
 }

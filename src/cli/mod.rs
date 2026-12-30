@@ -1,3 +1,4 @@
+mod module_meta;
 mod nshm;
 mod paths;
 mod project;
@@ -180,7 +181,7 @@ pub(super) fn main() -> Result<()> {
     }
     checked(&mut nsh, "nsh build")?;
     let runner = work.join("runner");
-    config.speech = runner::write(&runner, app, arch, &config, &opts)?;
+    runner::write(&runner, app, arch, &mut config, &opts)?;
     let library = runner::build(&runner, &ndk, arch, release, opts.verbose)?;
     let signed = project::generate(&out, &config, &build, dev_port, &opts, &ndk, arch, &library)?;
     println!("DevEco project: {}", out.display());

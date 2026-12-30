@@ -1,5 +1,6 @@
 //! Write the Stage application around the generated native runner.
 
+mod stage;
 use crate::cli::{
     Options, Runtime, clear_generated,
     paths::join_relative,
@@ -87,53 +88,9 @@ struct LaunchScreen {
     image: Option<Themed<PathBuf>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HarmonyUsedScene {
-    #[serde(default = "default_abilities")]
-    abilities: Vec<String>,
-    #[serde(default = "default_when")]
-    when: String,
-}
-
-fn default_abilities() -> Vec<String> {
-    vec!["EntryAbility".to_owned()]
-}
-
-fn default_when() -> String {
-    "inuse".to_owned()
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HarmonyPermission {
-    name: String,
-    reason: Option<String>,
-    used_scene: Option<HarmonyUsedScene>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HarmonyMetadata {
-    name: String,
-    value: Option<String>,
-    resource: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HarmonyConfig {
-    #[serde(default)]
-    permissions: Vec<HarmonyPermission>,
-    #[serde(default)]
-    metadata: Vec<HarmonyMetadata>,
-    #[serde(default)]
-    query_schemes: Vec<String>,
-    #[serde(default)]
-    background_modes: Vec<String>,
-    #[serde(default)]
-    strings: BTreeMap<String, String>,
-}
+use super::module_meta::{
+    self, HarmonyMeta, Permission as HarmonyPermission, UsedScene as HarmonyUsedScene,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -167,7 +124,11 @@ pub(crate) struct Config {
     features: Vec<String>,
     updater_json: Option<Vec<u8>>,
     capabilities: Value,
-    harmonyos: HarmonyConfig,
+    pub(crate) harmonyos: HarmonyMeta,
+    pub(crate) push: bool,
+    pub(crate) camera: bool,
+    pub(crate) location: bool,
+    pub(crate) photos: bool,
     pub(crate) speech: bool,
 }
 
@@ -275,7 +236,7 @@ impl Config {
             ),
         };
         let updater_json = build_updater_config_bytes(&manifest, &id, &name, &version, build)?;
-        let harmonyos = parse_harmonyos_config(&manifest)?;
+        let harmonyos = HarmonyMeta::from_app_json(app, &manifest)?;
 
         Ok(Self {
             id,
@@ -294,6 +255,10 @@ impl Config {
             capabilities,
             harmonyos,
             speech: false,
+            push: false,
+            camera: false,
+            location: false,
+            photos: false,
         })
     }
 
@@ -308,22 +273,6 @@ impl Config {
     pub(crate) fn has_updater(&self) -> bool {
         self.updater_json.is_some()
     }
-}
-
-fn parse_harmonyos_config(manifest: &Value) -> Result<HarmonyConfig> {
-    let Some(raw) = manifest.get("harmonyos").filter(|v| !v.is_null()) else {
-        return Ok(HarmonyConfig::default());
-    };
-    let obj = raw
-        .as_object()
-        .context("nsh.json `harmonyos` must be an object")?;
-    let mut filtered = Map::new();
-    for (k, v) in obj {
-        if k != "launchScreen" {
-            filtered.insert(k.clone(), v.clone());
-        }
-    }
-    serde_json::from_value(Value::Object(filtered)).context("Invalid nsh.json `harmonyos` section")
 }
 
 fn build_updater_config_bytes(
@@ -1194,6 +1143,15 @@ fn ability_skills(config: &Config) -> Result<(Value, FileTypeArtifacts)> {
             "uris": [{ "scheme": "gpui-notification" }],
         }),
     ];
+    if config.push
+        && !config
+            .harmonyos
+            .abilities
+            .iter()
+            .any(|a| stage::ability_declares_action(a, "action.ohos.push.listener"))
+    {
+        skills.push(json!({"actions":["action.ohos.push.listener"]}));
+    }
     if !config.schemes.is_empty() {
         let uris: Vec<Value> = config
             .schemes
@@ -1385,24 +1343,18 @@ fn resources(
     write_json(&raw.join("nsh-launch.json"), launch)
 }
 
-fn permission_reason_key(name: &str) -> String {
-    let suffix = name
-        .rsplit('.')
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase()
-        .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
-    format!("nsh_{suffix}_reason")
-}
+use module_meta::permission_reason_key;
 
 fn permissions(config: &Config, caps: Option<&Value>, dev: bool) -> (Value, Value) {
     let mut perms: Vec<HarmonyPermission> = vec![
         HarmonyPermission {
+            localized_reasons: Default::default(),
             name: "ohos.permission.VIBRATE".to_owned(),
             reason: None,
             used_scene: None,
         },
         HarmonyPermission {
+            localized_reasons: Default::default(),
             name: "ohos.permission.PRIVACY_WINDOW".to_owned(),
             reason: None,
             used_scene: None,
@@ -1427,6 +1379,7 @@ fn permissions(config: &Config, caps: Option<&Value>, dev: bool) -> (Value, Valu
         push_or_merge(
             &mut perms,
             HarmonyPermission {
+                localized_reasons: Default::default(),
                 name: "ohos.permission.INTERNET".to_owned(),
                 reason: None,
                 used_scene: None,
@@ -1435,6 +1388,7 @@ fn permissions(config: &Config, caps: Option<&Value>, dev: bool) -> (Value, Valu
         push_or_merge(
             &mut perms,
             HarmonyPermission {
+                localized_reasons: Default::default(),
                 name: "ohos.permission.GET_NETWORK_INFO".to_owned(),
                 reason: None,
                 used_scene: None,
@@ -1471,6 +1425,7 @@ fn permissions(config: &Config, caps: Option<&Value>, dev: bool) -> (Value, Valu
         push_or_merge(
             &mut perms,
             HarmonyPermission {
+                localized_reasons: Default::default(),
                 name: name.to_owned(),
                 reason: Some(reason.to_owned()),
                 used_scene: Some(HarmonyUsedScene {
@@ -1491,6 +1446,15 @@ fn permissions(config: &Config, caps: Option<&Value>, dev: bool) -> (Value, Valu
         obj.insert("name".to_owned(), Value::String(perm.name.clone()));
         if let Some(reason) = perm.reason {
             let reason_ref = if reason.starts_with("$string:") {
+                if reason == "$string:nsh_microphone_reason" {
+                    strings
+                        .entry("nsh_microphone_reason".to_owned())
+                        .or_insert_with(|| "Recognize speech in the Native Shell app.".to_owned());
+                } else if reason == "$string:nsh_location_reason" {
+                    strings
+                        .entry("nsh_location_reason".to_owned())
+                        .or_insert_with(|| "The app shows where you are.".to_owned());
+                }
                 reason
             } else {
                 let key = permission_reason_key(&perm.name);
@@ -1520,7 +1484,13 @@ fn permissions(config: &Config, caps: Option<&Value>, dev: bool) -> (Value, Valu
     (Value::Array(rendered_perms), json!({ "string": reasons }))
 }
 
-fn providers(out: &Path, runtime: Runtime, speech: bool) -> Result<()> {
+fn providers(
+    out: &Path,
+    runtime: Runtime,
+    speech: bool,
+    push: bool,
+    h: &HarmonyMeta,
+) -> Result<()> {
     let directory = out.join("entry/src/main/ets/providers");
     let mut source =
         include_str!("../../template/entry/src/main/ets/providers/PlatformProviders.ets")
@@ -1546,10 +1516,25 @@ fn providers(out: &Path, runtime: Runtime, speech: bool) -> Result<()> {
             }
         }};
     }
-    provider!("Share", true);
-    provider!("Trash", true);
-    provider!("Tray", true);
-    provider!("Speech", speech);
+    provider!("Share", h.providers.share.is_none());
+    provider!(
+        "Trash",
+        h.providers.trash.is_none()
+            && h.providers.get("files").is_none()
+            && !h
+                .dependencies
+                .contains_key("@ohos-rs/ability-plugin-files-hms")
+    );
+    provider!(
+        "Tray",
+        h.providers.tray.is_none()
+            && h.providers.get("statusbar").is_none()
+            && !h
+                .dependencies
+                .contains_key("@ohos-rs/ability-plugin-statusbar-hms")
+    );
+    provider!("Speech", speech && h.providers.speech.is_none());
+    provider!("Push", push && h.providers.push.is_none());
     save(&directory.join("PlatformProviders.ets"), source)
 }
 
@@ -1570,6 +1555,7 @@ pub(crate) fn generate(
         "Choose an empty output directory. {} contains another project",
         out.display()
     );
+    stage::validate(&config.harmonyos, opts.runtime_os)?;
     let staged_icon = stage_app_icon(config.icon.as_ref())?;
     let staged_launch =
         stage_launch_screen(config.launch_screen.as_ref(), config.appearance.as_deref())?;
@@ -1591,7 +1577,13 @@ pub(crate) fn generate(
         "entry/src/main/cpp/types/libnsh_platform_harmonyos_gpui/oh-package.json5",
         "entry/src/main/ets/core/NshRuntimeTypes.ets",
         "entry/src/main/ets/desktop/DesktopMenuUtils.ets",
-        "entry/src/main/ets/entryability/EntryAbility.ets",
+        "entry/src/main/ets/core/NativeTabBar.ets",
+        "entry/src/main/ets/core/NativeMobileMenus.ets",
+        "entry/src/main/ets/core/NativeExtensions.ets",
+        "entry/src/main/ets/features/NativeCamera.ets",
+        "entry/src/main/ets/features/NativePhotos.ets",
+        "entry/src/main/ets/features/NativePush.ets",
+        "entry/src/main/ets/features/NativeLocation.ets",
         "entry/src/main/ets/features/NativeClipboard.ets",
         "entry/src/main/ets/features/NativeNotifications.ets",
         "entry/src/main/ets/features/NativePicker.ets",
@@ -1606,6 +1598,26 @@ pub(crate) fn generate(
         "entry/src/main/ets/providers/PlatformProviderTypes.ets",
         "entry/src/main/resources/base/profile/main_pages.json"
     );
+    let extras = include_str!("../../template/entry/src/main/ets/core/ExtraServices.ets")
+        .replace("FEATURE_LOCATION", &config.location.to_string())
+        .replace("FEATURE_CAMERA", &config.camera.to_string())
+        .replace("FEATURE_PUSH", &config.push.to_string())
+        .replace("FEATURE_PHOTOS", &config.photos.to_string());
+    save(
+        &out.join("entry/src/main/ets/core/ExtraServices.ets"),
+        extras,
+    )?;
+    let entry_push = config.push
+        && !config
+            .harmonyos
+            .abilities
+            .iter()
+            .any(|a| stage::ability_declares_action(a, "action.ohos.push.listener"));
+    let entry = stage::entry_ability(&config.harmonyos, opts.runtime_os, entry_push)?;
+    save(
+        &out.join("entry/src/main/ets/entryability/EntryAbility.ets"),
+        entry,
+    )?;
     let mut module: Value =
         serde_json::from_str(include_str!("../../template/entry/src/main/module.json5"))?;
     module["module"]["deviceTypes"] = match opts.runtime_os {
@@ -1651,8 +1663,32 @@ pub(crate) fn generate(
     } else {
         None
     };
-    providers(out, opts.runtime_os, config.speech)?;
-    let (permissions, reasons) = permissions(config, capabilities.as_ref(), port.is_some());
+    providers(
+        out,
+        opts.runtime_os,
+        config.speech,
+        config.push,
+        &config.harmonyos,
+    )?;
+    let (mut permissions, reasons) = permissions(config, capabilities.as_ref(), port.is_some());
+    let quit_permission = "ohos.permission.PREPARE_APP_TERMINATE";
+    let explicit = permissions
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["name"] == quit_permission);
+    let quit = explicit
+        || port.is_some()
+        || config.rust()
+        || fs::read_to_string(build.join("bundle.js"))
+            .is_ok_and(|source| source.contains("setQuitRequestOptions"));
+    if quit && !explicit {
+        permissions
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":quit_permission}));
+    }
+    stage::stage(out, config, &mut module["module"], quit)?;
     if permissions != json!([]) {
         module["module"]["requestPermissions"] = permissions;
     }
@@ -1771,6 +1807,149 @@ mod tests {
         assert!(!cfg.rust());
         write_json(&file, json!({"id":"bad/filename"}))?;
         assert!(Config::read(&app).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn source_hars_reuse_sibling_modules_and_the_entry_ability_version() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("nshm-deps/hms/oh-package.json5");
+        let source =
+            r#"{dependencies: {files: "workspace:*", ability: "workspace:*", other: "1.0.0"}}"#;
+        save(&path, source)?;
+        let modules = [json!({"srcPath":"./nshm-deps/hms"})];
+        let entry = json!({"files":"file:../nshm-deps/files","ability":"1.0.0-beta.12"});
+        stage::resolve_har_workspace(tmp.path(), &modules, entry.as_object().unwrap())?;
+        assert_eq!(
+            read(&path)["dependencies"],
+            json!({"files":"file:../files","ability":"1.0.0-beta.12","other":"1.0.0"})
+        );
+        save(&path, source)?;
+        assert!(stage::resolve_har_workspace(tmp.path(), &modules, &Map::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn project_stages_providers_permissions_hars_and_removes_stale_sources() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let app = tmp.path();
+        let out = app.join("out");
+        let build = app.join("build");
+        let main = out.join("entry/src/main");
+        let ndk = Ndk {
+            native: app.join("native"),
+        };
+        let arch = Arch::Arm64;
+        let lib = app.join(runner::LIBRARY);
+        save(&lib, "so")?;
+        save(
+            &ndk.native
+                .join("llvm/lib")
+                .join(arch.clang_target())
+                .join("libc++_shared.so"),
+            "cpp",
+        )?;
+        save(&build.join("app.json"), "{}")?;
+        save(
+            &build.join("bundle.js"),
+            "Application.setQuitRequestOptions({})",
+        )?;
+        save(
+            &app.join("kit/oh-package.json5"),
+            r#"{"name":"@demo/kit","version":"1.0.0"}"#,
+        )?;
+        save(&app.join("kit/index.ets"), "export const foo = 42;")?;
+        save(&app.join("Echo.ets"), "export default class Echo {}")?;
+        save(&app.join("extra.har"), "test")?;
+        let opts = Options::try_parse_from(["gpui", "package"])?;
+        let render = || -> Result<()> {
+            let cfg = Config::read(app)?;
+            generate(&out, &cfg, &build, None, &opts, &ndk, arch, &lib)?;
+            Ok(())
+        };
+        let file = app.join("nsh.json");
+        write_json(
+            &file,
+            json!({"id":"com.test.modules","harmonyos":{
+                "provider":"@demo/kit",
+                "providers":{"share":"@demo/kit#Shared"},
+                "dependencies":{"@demo/kit":"file:kit","extra":"file:extra.har"},
+                "permissions":[{"name":"CAMERA","when":"always","reason":{"base":"Use camera","zh-CN":"拍照"}}],
+                "strings":{"foo":"Foo","zh-CN":{"foo":"示例"}},
+                "abilities":[{"name":"Echo","srcEntry":"./ets/echo/Echo.ets","srcFile":"Echo.ets"}],
+                "extensionAbilities":[{"name":"Notif","srcEntry":"./ets/echo/Notif.ets","type":"remoteNotification","srcFile":"Echo.ets"}]
+            }}),
+        )?;
+        render()?;
+        let module = &read(&main.join("module.json5"))["module"];
+        assert_eq!(module["abilities"][1]["name"], "Echo");
+        assert_eq!(module["extensionAbilities"][0]["name"], "Notif");
+        let permissions = module["requestPermissions"].as_array().unwrap();
+        assert!(
+            permissions
+                .iter()
+                .any(|p| p["name"] == "ohos.permission.PREPARE_APP_TERMINATE")
+        );
+        assert!(
+            permissions.iter().any(
+                |p| p["name"] == "ohos.permission.CAMERA" && p["usedScene"]["when"] == "always"
+            )
+        );
+        let locale = main.join("resources/zh_CN/element/string.json");
+        assert_eq!(read(&locale)["string"].as_array().unwrap().len(), 2);
+        let stage = main.join("ets/entryabilitystage/EntryAbilityStage.ets");
+        let source = fs::read_to_string(&stage)?;
+        assert!(source.contains("Shared as provider_share"));
+        assert!(source.contains("onPrepareTerminationAsync"));
+        assert!(!main.join("ets/providers/HmsShareProvider.ets").exists());
+        let deps = &read(&out.join("entry/oh-package.json5"))["dependencies"];
+        assert!(deps["extra"].as_str().unwrap().ends_with("/extra.har"));
+        assert!(
+            deps["@demo/kit"]
+                .as_str()
+                .unwrap()
+                .starts_with("file:../nshm-deps/")
+        );
+        assert_eq!(
+            read(&out.join("build-profile.json5"))["modules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(main.join("ets/echo/Echo.ets").exists());
+        save(&main.join("ets/echo/user.ets"), "user")?;
+        write_json(&file, json!({"id":"com.test.modules"}))?;
+        save(&build.join("bundle.js"), "mount()")?;
+        render()?;
+        assert!(!stage.exists() && !locale.exists() && !main.join("ets/echo/Echo.ets").exists());
+        assert!(main.join("ets/echo/user.ets").exists());
+        assert!(!out.join("nshm-deps").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ability_plugin_constructors_share_the_nsh_provider_instances() -> Result<()> {
+        let h = HarmonyMeta::from_app_json(
+            Path::new("."),
+            &json!({"harmonyos":{
+                "dependencies":{"@ohos-rs/ability-plugin-files":"1.0.0-beta.13","@demo/files":"1.0.0",
+                                "@ohos-rs/ability-plugin-statusbar":"1.0.0-beta.13",
+                                "@ohos-rs/ability-plugin-statusbar-hms":"1.0.0-beta.12"},
+                "providers":{"files":"@demo/files#CustomFiles"}
+            }}),
+        )?;
+        let entry = stage::entry_ability(&h, Runtime::Harmonyos, false)?;
+        for line in [
+            "CustomFiles as abilityFiles",
+            "new FilesPlugin(abilityFiles)",
+            "new HmsStatusbarProvider()",
+            "new StatusbarPlugin(abilityStatusbar)",
+            "setAbilityProviderDefaults(abilityFiles as NshTrashProvider, abilityStatusbar as NshTrayProvider)",
+        ] {
+            assert!(entry.contains(line), "{line}");
+        }
+        assert!(stage::entry_ability(&h, Runtime::Openharmony, false).is_err());
         Ok(())
     }
 
@@ -2041,6 +2220,41 @@ mod tests {
     }
 
     #[test]
+    fn service_permissions_include_referenced_resources_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let out = tmp.path();
+        write_json(&out.join("nsh.json"), json!({"id":"com.example.extras"}))?;
+        let mut config = Config::read(out)?;
+        config.speech = true;
+        for (name, key) in [
+            ("MICROPHONE", "nsh_microphone_reason"),
+            ("LOCATION", "nsh_location_reason"),
+            ("APPROXIMATELY_LOCATION", "nsh_location_reason"),
+        ] {
+            config.harmonyos.permissions.push(HarmonyPermission {
+                name: format!("ohos.permission.{name}"),
+                reason: Some(format!("$string:{key}")),
+                localized_reasons: Default::default(),
+                used_scene: None,
+            });
+        }
+        let (list, reasons) = permissions(&config, None, false);
+        let strings = reasons["string"].as_array().unwrap();
+        assert_eq!(strings.len(), 2);
+        for item in list.as_array().unwrap() {
+            if let Some(name) = item["reason"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("$string:"))
+            {
+                assert!(strings.iter().any(
+                    |s| s["name"] == name && s["value"].as_str().is_some_and(|v| !v.is_empty())
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn media_permissions_and_hms_providers_follow_the_app() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let out = tmp.path();
@@ -2070,9 +2284,9 @@ mod tests {
         let (both, _) = permissions(&config, Some(&caps), false);
         assert_eq!(both, web);
         let dir = out.join("entry/src/main/ets/providers");
-        providers(out, Runtime::Harmonyos, true)?;
+        providers(out, Runtime::Harmonyos, true, true, &config.harmonyos)?;
         assert!(dir.join("HmsSpeechProvider.ets").is_file());
-        providers(out, Runtime::Openharmony, true)?;
+        providers(out, Runtime::Openharmony, true, true, &config.harmonyos)?;
         assert!(!dir.join("HmsSpeechProvider.ets").exists());
         let source = fs::read_to_string(dir.join("PlatformProviders.ets"))?;
         assert!(!source.contains("Hms"));

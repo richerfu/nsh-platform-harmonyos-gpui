@@ -757,11 +757,19 @@ impl NavOverlay {
                 scale,
                 dark,
                 text_system.as_ref(),
-                exclude_from,
+                Capture::Box(exclude_from),
             )
         });
         let to_px = to_view.and_then(|v| {
-            snapshot_view_box(v, size, overflow, scale, dark, text_system.as_ref(), None)
+            snapshot_view_box(
+                v,
+                size,
+                overflow,
+                scale,
+                dark,
+                text_system.as_ref(),
+                Capture::Box(None),
+            )
         });
         if let Some(p) = &from_px {
             shader_view.set_input(
@@ -909,27 +917,27 @@ fn snapshot_children(
     dark: bool,
     text_system: Option<&Arc<gpui::TextSystem>>,
 ) -> Option<SnapshotPixels> {
-    let (pw, ph, s) = snapshot_dimensions(size, overflow, scale)?;
-    let mut pm = sk::Pixmap::new(pw, ph)?;
-    let root_xform = sk::Transform::from_scale(s, s)
-        .pre_concat(sk::Transform::from_translate(overflow.0, overflow.0));
-    let mut pm_mut = pm.as_mut();
-    snapshot_node(
-        &mut pm_mut,
+    snapshot_view_box(
         view,
-        root_xform,
-        1.0,
+        size,
+        overflow,
+        scale,
         dark,
         text_system,
-        true,
-        None,
-        None,
-    );
-    Some(pixmap_to_premul_bgra(&pm))
+        Capture::Content,
+    )
 }
 
-/// Captures `view` (including its own background and children, excluding
-/// `exclude` if provided) into a box of `size`.
+#[derive(Clone, Copy)]
+enum Capture<'a> {
+    /// Shader input without the effect's own background.
+    Content,
+    /// Include the complete view, optionally excluding a navigation target.
+    Box(Option<&'a NshView>),
+    /// Apply opacity and clipping once, after compositing the group.
+    Group,
+}
+
 fn snapshot_view_box(
     view: &NshView,
     size: Size<Points>,
@@ -937,7 +945,7 @@ fn snapshot_view_box(
     scale: f32,
     dark: bool,
     text_system: Option<&Arc<gpui::TextSystem>>,
-    exclude: Option<&NshView>,
+    capture: Capture<'_>,
 ) -> Option<SnapshotPixels> {
     let (pw, ph, s) = snapshot_dimensions(size, overflow, scale)?;
     let mut pm = sk::Pixmap::new(pw, ph)?;
@@ -951,9 +959,8 @@ fn snapshot_view_box(
         1.0,
         dark,
         text_system,
-        false,
+        capture,
         None,
-        exclude,
     );
     Some(pixmap_to_premul_bgra(&pm))
 }
@@ -1075,18 +1082,22 @@ fn snapshot_node(
     opacity: f32,
     dark: bool,
     text_system: Option<&Arc<gpui::TextSystem>>,
-    is_effect_root: bool,
+    capture: Capture<'_>,
     outer_mask: Option<&sk::Mask>,
-    exclude: Option<&NshView>,
 ) {
+    let exclude = match capture {
+        Capture::Box(exclude) => exclude,
+        _ => None,
+    };
+    let is_child = matches!(capture, Capture::Box(_));
     if exclude.is_some_and(|ex| ex == view) {
         return;
     }
     let state = view.state();
-    if !is_effect_root && (state.style.hidden || state.concealed) {
+    if is_child && (state.style.hidden || state.concealed) {
         return;
     }
-    let op = if is_effect_root {
+    let op = if !is_child {
         opacity
     } else {
         opacity * state.opacity()
@@ -1094,14 +1105,14 @@ fn snapshot_node(
     if op <= 0.0 {
         return;
     }
-    let own_mask = if is_effect_root {
+    let own_mask = if !is_child {
         None
     } else {
         build_view_clip_mask(pm.width(), pm.height(), &state, transform)
     };
     let combined = combine_clip_masks(own_mask, outer_mask);
     let active_mask = combined.as_ref().or(outer_mask);
-    if !is_effect_root {
+    if !matches!(capture, Capture::Content) {
         paint_view_self(pm, &state, transform, op, dark, text_system, active_mask);
     } else {
         // Inside an effect view: capture its own text/image/canvas content
@@ -1121,9 +1132,8 @@ fn snapshot_node(
                 op,
                 dark,
                 text_system,
-                false,
+                Capture::Box(exclude),
                 active_mask,
-                exclude,
             );
         }
     });
@@ -1434,4 +1444,165 @@ fn upload_premul_bgra(
     }
     let image = image::RgbaImage::from_raw(width, height, buf)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
+}
+
+/// Isolate a subtree when the effect needs the rendered pixels. Ordinary
+/// views and simple color filters continue through GPUI's normal drawing path.
+pub(crate) fn draw_group(cx: &mut DrawCx<'_>, view: &NshView) -> bool {
+    let state = view.state();
+    let mode = state.style.blend_mode;
+    let e = state.style.effects.as_deref();
+    let masks = e.map_or(&[][..], |e| e.mask_images.as_slice());
+    let filters = e.map_or(&[][..], |e| e.filters.as_slice());
+    let backdrop = e.map_or(&[][..], |e| e.backdrop_filters.as_slice());
+    let blend = mode != nsh_core::BlendMode::Normal;
+    let blur = filters
+        .iter()
+        .any(|f| matches!(f,nsh_core::Filter::Blur(r) if r.0>0.));
+    if !blend && !blur && backdrop.is_empty() && masks.is_empty() {
+        return false;
+    }
+    let size = state.frame.size;
+    let (w, h) = (size.width.0, size.height.0);
+    if w <= 0. || h <= 0. || cx.culled() {
+        return true;
+    }
+    // Keep the transparent border of unbounded blurs so pixels can spread
+    // outside the view rather than being clamped to its first/last texel.
+    let overflow = if !state.clips()
+        && state.style.clip_path().is_none()
+        && !blend
+        && backdrop.is_empty()
+        && masks.is_empty()
+    {
+        Points(
+            filters
+                .iter()
+                .map(|f| match f {
+                    nsh_core::Filter::Blur(r) => 3. * r.0.max(0.),
+                    nsh_core::Filter::DropShadow {
+                        offset_x,
+                        offset_y,
+                        blur,
+                        ..
+                    } => 3. * blur.0.max(0.) + offset_x.0.abs().max(offset_y.0.abs()),
+                    _ => 0.,
+                })
+                .sum::<f32>()
+                .ceil()
+                .min(256.),
+        )
+    } else {
+        Points::ZERO
+    };
+    let Some((pw, ph, scale)) = snapshot_dimensions(size, overflow, cx.scale) else {
+        return false;
+    };
+    let system = cx.app.text_system().clone();
+    let back = if blend || !backdrop.is_empty() {
+        let Some(surface) = Surface::all_live()
+            .into_iter()
+            .find(|s| s.view(view.id()).as_ref() == Some(view))
+        else {
+            return false;
+        };
+        let Some(pixels) = snapshot_backdrop(
+            &surface,
+            view,
+            size,
+            Points::ZERO,
+            cx.scale,
+            cx.dark,
+            Some(&system),
+        ) else {
+            return false;
+        };
+        Some(pixels.bgra)
+    } else {
+        None
+    };
+    let Some(mut group) = snapshot_view_box(
+        view,
+        size,
+        overflow,
+        cx.scale,
+        cx.dark,
+        Some(&system),
+        Capture::Group,
+    ) else {
+        return false;
+    };
+    let clip = build_view_clip_mask(pw, ph, &state, sk::Transform::from_scale(scale, scale));
+    let opacity = cx.opacity * state.opacity();
+    let sampler = crate::decor::gradient::BackgroundSampler::new(
+        nsh_core::Color::TRANSPARENT,
+        masks,
+        w,
+        h,
+        |c| [0., 0., 0., f32::from(c.0 as u8) / 255.],
+    );
+    let mut key = FxHasher::default();
+    key.write(b"nsh:group");
+    key.write_u32(pw);
+    key.write_u32(ph);
+    key.write_u32(scale.to_bits());
+    key.write(&group.bgra);
+    if let Some(b) = &back {
+        key.write(b);
+    }
+    key.write(mode.name().as_bytes());
+    key.write(format!("{filters:?}{backdrop:?}{:?}", cx.matrix).as_bytes());
+    key.write_u32(opacity.to_bits());
+    if let Some(mask) = &clip {
+        key.write(mask.data());
+    }
+    sampler.hash_into(&mut key);
+    let matrix = cx.matrix;
+    let image = crate::decor::gradient::cached_image(cx, key.finish(), || {
+        let mut fg = crate::composition::Layer::from_bgra(pw, ph, std::mem::take(&mut group.bgra))?;
+        fg.filters(filters, scale);
+        if let Some(bytes) = back {
+            let mut bg = crate::composition::Layer::from_bgra(pw, ph, bytes)?;
+            bg.filters(backdrop, scale);
+            bg.over(&fg, mode);
+            fg = bg;
+        }
+        if !masks.is_empty() {
+            fg.mask(|x, y| sampler.sample(((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale))[3]);
+        }
+        if let Some(mask) = &clip {
+            fg.mask(|x, y| f32::from(mask.data()[(y * pw + x) as usize]) / 255.);
+        }
+        if let Some(m) = matrix {
+            fg.matrix(&m);
+        }
+        Some(RenderImage::new(vec![image::Frame::new(
+            fg.straight_bgra(opacity),
+        )]))
+    });
+    let Some(image) = image else {
+        return false;
+    };
+    {
+        let ov = overflow.0;
+        let placed = cx.rect(-ov, -ov, w + ov * 2., h + ov * 2.);
+        let radii = if ov > 0. || clip.is_some() {
+            [0.; 4]
+        } else {
+            state.radii()
+        };
+        let (bounds, corners) = cx.clip_rounded(
+            placed,
+            Corners {
+                top_left: gpui::px(radii[0]),
+                top_right: gpui::px(radii[1]),
+                bottom_right: gpui::px(radii[2]),
+                bottom_left: gpui::px(radii[3]),
+            },
+        );
+        cx.paint(|window, _| {
+            let _ = window.paint_image(bounds, placed, corners, image, 0, false);
+        });
+    }
+    true
 }

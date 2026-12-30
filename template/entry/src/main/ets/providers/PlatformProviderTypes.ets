@@ -1,12 +1,20 @@
-import { common } from "@kit.AbilityKit";
+import { common, UIAbility } from "@kit.AbilityKit";
 import { emitter } from "@kit.BasicServicesKit";
 import { image } from "@kit.ImageKit";
+
+export interface NshShareAnchor {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 export interface NshShareRequest {
   paths?: string[];
   text?: string;
   uri?: string;
   title?: string;
+  anchor?: NshShareAnchor;
 }
 
 export interface NshShareResult {
@@ -137,12 +145,13 @@ export interface NshTrayItem {
 
 export interface NshTrayProvider {
   readonly unsupportedMessage?: string;
-  isAvailable(context: common.UIAbilityContext): Promise<boolean>;
+  isAvailable?(context: common.UIAbilityContext): Promise<boolean>;
+  isSupported?(context: common.UIAbilityContext): Promise<boolean>;
   addToStatusBar(context: common.UIAbilityContext, item: NshTrayItem): Promise<void>;
   removeFromStatusBar(context: common.UIAbilityContext): Promise<void>;
   removeFromStatusBarSync?(context: common.UIAbilityContext): void;
-  updateStatusBarMenu(context: common.UIAbilityContext, menus: NshTrayGroupMenu[]): Promise<void>;
-  updateStatusBarIcon(context: common.UIAbilityContext, icon: NshTrayIcon): Promise<void>;
+  updateStatusBarMenu(context: common.UIAbilityContext, menus: NshTrayGroupMenu[]): Promise<void> | void;
+  updateStatusBarIcon(context: common.UIAbilityContext, icon: NshTrayIcon): Promise<void> | void;
   updateStatusBarHoverTips(context: common.UIAbilityContext, tips: string): Promise<void>;
   onIconClick(callback: (event: emitter.EventData) => void): void;
   offIconClick(callback: (event: emitter.EventData) => void): void;
@@ -150,11 +159,38 @@ export interface NshTrayProvider {
   offRightMenuClick(callback: (event: emitter.EventData) => void): void;
 }
 
+export interface NshPushMessage {
+  id?: string;
+  threadId?: string;
+  payload: string;
+}
+
+export interface NshPushForegroundPresentation {
+  banner: boolean;
+  list: boolean;
+  sound: boolean;
+  badge: boolean;
+}
+
+export interface NshPushListener {
+  onToken: (token: string) => void;
+  onNotification: (message: NshPushMessage) => NshPushForegroundPresentation;
+  onBackground: (message: NshPushMessage, complete: (result: string) => void) => void;
+}
+
+export interface NshPushProvider {
+  isAvailable(): boolean;
+  getToken(context?: common.UIAbilityContext): Promise<string>;
+  attachAbility?(ability: UIAbility): () => void;
+  setListener?(listener?: NshPushListener): void;
+}
+
 export interface NshPlatformProviders {
   share?: NshShareProvider;
   trash?: NshTrashProvider;
   speech?: NshSpeechProvider;
   tray?: NshTrayProvider;
+  push?: NshPushProvider;
 }
 
 export interface ResolvedPlatformProviders {
@@ -162,6 +198,7 @@ export interface ResolvedPlatformProviders {
   trash: NshTrashProvider;
   speech: NshSpeechProvider;
   tray: NshTrayProvider;
+  push: NshPushProvider;
 }
 
 export function defaultMapSpeechError(code?: number): string {
@@ -246,4 +283,13 @@ export class UnsupportedTrayProvider implements NshTrayProvider {
   offIconClick(_callback: (event: emitter.EventData) => void): void {}
   onRightMenuClick(_callback: (event: emitter.EventData) => void): void {}
   offRightMenuClick(_callback: (event: emitter.EventData) => void): void {}
+}
+
+export class UnsupportedPushProvider implements NshPushProvider {
+  isAvailable(): boolean {
+    return false;
+  }
+  async getToken(_context?: common.UIAbilityContext): Promise<string> {
+    throw new Error("pushService is not supported on OpenHarmony");
+  }
 }

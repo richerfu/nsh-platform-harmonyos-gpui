@@ -286,3 +286,110 @@ export function supportsFolderSelection(): boolean {
     return false;
   }
 }
+
+
+export interface CameraReply {
+  phase: string;
+  file?: PickedDescriptor;
+  error?: string;
+}
+
+export interface PhotosAccessReply {
+  granted: boolean;
+  asked: boolean;
+  observing?: boolean;
+}
+
+export interface PhotosAssetItem {
+  id: string;
+  width: number;
+  height: number;
+  orientation: number;
+}
+
+export interface PhotosRecentReply {
+  assets?: PhotosAssetItem[];
+  errorCode?: number;
+  errorKind?: string;
+  errorMessage?: string;
+}
+
+export interface PhotosReadReply {
+  bytes?: Uint8Array;
+  fd?: number;
+  name?: string;
+  width?: number;
+  height?: number;
+  errorCode?: number;
+  errorKind?: string;
+  errorMessage?: string;
+}
+
+export interface PushEventPayload {
+  kind: string;
+  token?: string;
+  id?: string;
+  threadId?: string;
+  payload?: string;
+  error?: string;
+}
+
+export interface PushEventReply {
+  banner: boolean;
+  list: boolean;
+  sound: boolean;
+  badge: boolean;
+  completionId?: number;
+}
+
+export interface LocationDriver {
+  isAvailable(): boolean;
+  wasAsked(): boolean;
+  queryStatus(): string | undefined;
+  observeEnabledChange(onChange: (enabled: boolean) => void): void;
+  observeStatusChange?(onChange: (status?: string) => void): void;
+  requestPermission(
+    key: number,
+    reply: (asked: boolean, prompted: boolean, status?: string) => void,
+  ): Promise<void>;
+  close(): void;
+}
+
+export interface CameraDriver {
+  takePhoto(
+    key: number,
+    savePath: string,
+    isClosed: () => boolean,
+    reply: (event: CameraReply) => void,
+  ): Promise<void>;
+  cancel(key: number): void;
+  close(): void;
+}
+
+export interface PhotosDriver {
+  isAvailable(): boolean;
+  hasAsked(): boolean;
+  observe(): boolean;
+  syncPermissionState(): void;
+  cancel(requestId: number): void;
+  requestAccess(reply: (result: PhotosAccessReply) => void): Promise<void>;
+  recent(
+    requestId: number,
+    limit: number,
+    reply: (result: PhotosRecentReply) => void,
+  ): Promise<void>;
+  thumbnail(
+    requestId: number,
+    id: string,
+    maxDimension: number,
+    reply: (result: PhotosReadReply) => void,
+  ): Promise<void>;
+  load(requestId: number, id: string, reply: (result: PhotosReadReply) => void): Promise<void>;
+  close(): void;
+}
+
+export interface PushDriver {
+  register(): Promise<void>;
+  completeBackground(completionId: number, result: string): void;
+  close(): void;
+}

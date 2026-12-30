@@ -39,6 +39,13 @@ impl Executor {
             .as_ref()
             .map_err(ToString::to_string)
     }
+    #[cfg(feature = "photos")]
+    pub(crate) fn photos() -> Result<&'static Self, String> {
+        static POOL: OnceLock<std::io::Result<Executor>> = OnceLock::new();
+        POOL.get_or_init(|| Self::new("nsh-photos", 2, 256))
+            .as_ref()
+            .map_err(ToString::to_string)
+    }
     /// Callers reserve a per-surface request permit before creating a reader.
     /// A response waiting indefinitely for bytes never occupies a connection worker.
     pub(crate) fn stream(job: impl FnOnce() + Send + 'static) -> Result<(), String> {

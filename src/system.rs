@@ -354,11 +354,14 @@ pub(crate) fn refresh_bridge_capabilities() {
     let web = crate::bridge::host().is_some_and(|h| h.web);
     for surface in Surface::all_live() {
         let mut env = surface.environment.get();
-        if env.web_views != web
+        let clipboard = crate::bridge::host().is_some();
+        if env.clipboard_write_result != clipboard
+            || env.web_views != web
             || env.web_input != web
             || env.web_evaluate != web
             || env.webview_requests != web
         {
+            env.clipboard_write_result = clipboard;
             env.web_views = web;
             env.web_input = web;
             env.web_evaluate = web;
@@ -434,6 +437,8 @@ pub(crate) fn window_prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &m
         bottom: Points(area[2]),
         left: Points(area[3]),
     };
+    env.reserved_regions =
+        crate::window::reserved_regions(window, [x, y, env.window.width.0, env.window.height.0]);
     env.keyboard_height = Points(area[4]);
     env.keyboard_duration = crate::viewport::keyboard_duration(env.desktop(), env.reduce_motion);
     surface.set_environment(env);
@@ -789,32 +794,50 @@ pub(crate) fn set_clipboard_text(text: &str) -> bool {
 /// Puts `text` (and optional `html` representation via `@ohos.pasteboard`) on
 /// the system clipboard without racing plain-text and rich-HTML writes.
 pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
-    let text_owned = text.to_owned();
-    let html_owned = html.filter(|h| !h.is_empty()).map(str::to_owned);
-    crate::rt::on_app(move |cx| {
-        if let Some(html) = html_owned {
-            cx.spawn(async move |cx| {
-                let ok = crate::bridge::service(json!({
-                    "op": "clipboard-write-html",
-                    "text": text_owned,
-                    "html": html,
-                }))
-                .await
-                .ok()
-                .and_then(|v| v["has"].as_bool())
-                .unwrap_or(false);
-                if !ok {
-                    cx.update(|cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text_owned));
-                    });
-                }
-            })
-            .detach();
-        } else {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text_owned));
-        }
-    });
+    queue_clipboard_write(None, text, html);
     true
+}
+
+// NSH resolves receipt promises in submission order. Internal editor copies
+// share the queue, but never consume a receipt belonging to an app command.
+fn queue_clipboard_write(surface: Option<&Surface>, text: &str, html: Option<&str>) {
+    thread_local! {
+        static LAST:RefCell<Option<futures_channel::oneshot::Receiver<()>>>=RefCell::new(None);
+    }
+    let text = text.to_owned();
+    let Some(session) = crate::bridge::host().map(|h| h.session) else {
+        crate::rt::on_app(move |cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)));
+        return;
+    };
+    let mut reporter = None;
+    if let Some(surface) = surface {
+        surface.control(|control| reporter = Some(control.clone()));
+    }
+    let html = html.filter(|h| !h.is_empty()).map(str::to_owned);
+    let (done, wait) = futures_channel::oneshot::channel();
+    let previous = LAST.with(|slot| slot.replace(Some(wait)));
+    crate::rt::on_app(move |cx| {
+        cx.spawn(async move |_| {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let written = crate::bridge::host().is_some_and(|h| h.session == session)
+                && crate::bridge::service(
+                    json!({"op":"clipboard-write-html","text":text,"html":html}),
+                )
+                .await
+                .is_ok_and(|v| v["has"] == true);
+            if let Some(control) = reporter {
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::ClipboardWrite,
+                    EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+                );
+            }
+            let _ = done.send(());
+        })
+        .detach();
+    });
 }
 
 fn read_clipboard_text(key: u64, id: u32, has_only: bool) {
@@ -1265,10 +1288,10 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::Dialog(dialog) => show_dialog(surface, dialog),
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
-            set_clipboard_text(text);
+            queue_clipboard_write(Some(surface), text, None);
         }
         Command::SetClipboardItem(item) => {
-            set_clipboard_item(&item.text, item.html.as_deref());
+            queue_clipboard_write(Some(surface), &item.text, item.html.as_deref());
         }
         Command::ReadClipboard { id, has_only } => {
             read_clipboard_text(surface.key(), *id, *has_only);

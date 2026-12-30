@@ -137,7 +137,11 @@ export class NativeTray implements TrayDriver {
     const tray = getPlatformProviders().tray;
     let supported = false;
     try {
-      supported = await tray.isAvailable(this.abilityContext);
+      if (tray.isAvailable) {
+        supported = await tray.isAvailable(this.abilityContext);
+      } else {
+        supported = (await tray.isSupported?.(this.abilityContext)) ?? true;
+      }
     } catch (error) {
       console.warn(`[NSH] statusBarManager unavailable: ${String(error)}`);
       return;
@@ -154,7 +158,11 @@ export class NativeTray implements TrayDriver {
     }
     this.trayRemoveSyncFn = (): void => {
       try {
-        tray.removeFromStatusBarSync?.(this.abilityContext);
+        if (tray.removeFromStatusBarSync) {
+          tray.removeFromStatusBarSync(this.abilityContext);
+        } else {
+          tray.removeFromStatusBar(this.abilityContext).catch((): void => {});
+        }
       } catch {}
     };
     this.trayUnsubscribeFn = (): void => {

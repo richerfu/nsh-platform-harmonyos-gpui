@@ -308,6 +308,52 @@ struct Face {
     metrics: Metrics,
 }
 
+static CATALOG: std::sync::RwLock<Option<gpui::FontCatalog>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_font_catalog(catalog: gpui::FontCatalog) {
+    *CATALOG.write().unwrap_or_else(|e| e.into_inner()) = Some(catalog);
+}
+
+fn variable_face(font: &Font, settings: nsh_core::FontVariationSettings) -> Option<Font> {
+    let axes = settings.axes();
+    if axes.is_empty() {
+        return None;
+    }
+    let catalog = CATALOG.read().ok()?.clone()?;
+    let base = catalog.resolve(font, None)?;
+    let data = catalog.face_data(&base)?;
+    let face = ttf_parser::Face::parse(data.bytes(), data.index()).ok()?;
+    // GPUI expects the complete fvar axis list in file order, in 16.16.
+    let coordinates: Vec<_> = face
+        .variation_axes()
+        .into_iter()
+        .map(|axis| {
+            let tag = axis.tag.to_bytes();
+            let default = data
+                .design_coordinates()
+                .iter()
+                .find(|v| v.tag == tag)
+                .map(|c| c.value as f32 / 65536.)
+                .unwrap_or_else(|| {
+                    if tag == *b"wght" {
+                        font.weight.0
+                    } else {
+                        axis.def_value
+                    }
+                });
+            let value = axes
+                .iter()
+                .find(|(k, _)| *k == tag)
+                .map_or(default, |(_, v)| *v);
+            gpui::FontDesignCoordinate {
+                tag,
+                value: (value.clamp(axis.min_value, axis.max_value) * 65536.).round() as i32,
+            }
+        })
+        .collect();
+    catalog.with_design_coordinates(&base, &coordinates)
+}
+
 /// What resolves a font: family, weight, italic, variant and explicit features.
 type FaceKey = (
     Option<FontFamily>,
@@ -315,6 +361,7 @@ type FaceKey = (
     bool,
     u8,
     nsh_core::FontFeatureSettings,
+    nsh_core::FontVariationSettings,
 );
 
 /// The fonts an engine knows, as of a [`FONT_GENERATION`].
@@ -441,6 +488,7 @@ impl GpuiTextEngine {
             style.italic,
             style.font_variant.0,
             style.font_feature_settings,
+            style.font_variation_settings,
         );
         let mut fonts = self.fonts();
         if let Some(face) = fonts.faces.get(&key) {
@@ -502,6 +550,7 @@ impl GpuiTextEngine {
                 FontStyle::Normal
             },
         };
+        let font = variable_face(&font, style.font_variation_settings).unwrap_or(font);
         let id = self.system.resolve_font(&font);
         let em = px(1.0);
         let or = |v: f32, default: f32| if v > 0.0 { v } else { default };
@@ -790,6 +839,7 @@ struct Paragraph {
 /// `lineHeight` (0: the font's), and what decorations need.
 #[derive(Debug, Clone, Copy)]
 struct SpanBox {
+    shift: f32,
     start: u32,
     end: u32,
     ascent: f32,
@@ -807,9 +857,12 @@ impl SpanBox {
     fn extents(&self) -> (f32, f32) {
         if self.line_height > 0.0 {
             let half = (self.line_height - self.ascent - self.descent) / 2.0;
-            (self.ascent + half, self.descent + half)
+            (
+                self.ascent + half + self.shift,
+                self.descent + half - self.shift,
+            )
         } else {
-            (self.ascent, self.descent)
+            (self.ascent + self.shift, self.descent - self.shift)
         }
     }
 }
@@ -1296,6 +1349,7 @@ impl TextEngine for GpuiTextEngine {
             let m = face.metrics;
             let (start, end) = t.spans.get(i).map_or((0, u), |sp| (sp.start, sp.end));
             spans.push(SpanBox {
+                shift: style.baseline_shift.0,
                 start,
                 end,
                 ascent: m.ascent * size,
@@ -2021,7 +2075,7 @@ impl GpuiTextEngine {
         }
         for g in &mut out.glyphs[first_glyph..] {
             g.x += shift;
-            g.y += baseline;
+            g.y += baseline - p.spans[span_at(&p.text.spans, g.style)].shift;
         }
         // Attachments by their `verticalAlign`; cap and x height of the
         // largest font.
@@ -2992,7 +3046,7 @@ fn decorate(
                     cx,
                     &s.style,
                     (ox + x0, x1 - x0),
-                    oy + line.baseline,
+                    oy + line.baseline - s.style.baseline_shift.0,
                     (b.size, b.x_height),
                     over,
                     px1,

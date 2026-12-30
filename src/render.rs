@@ -853,6 +853,9 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, local
     let frame_size = state.frame.size;
     drop(state);
     cx.set_transform(world);
+    if crate::shader::draw_group(cx, view) {
+        return;
+    }
     cx.push_opacity(opacity);
     if let Some(m) = matrix {
         cx.push_color_matrix(m);
@@ -955,6 +958,10 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
         // The view's own content stays inside it, as a UIKit view's drawing
         // stays in its backing store.
         cx.push_clip_rect(0.0, 0.0, w, h);
+    }
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = &state.gpu {
+        gpu.draw(cx, w, h);
     }
     crate::shader::draw(cx, view, &state);
     crate::text::draw(cx, &state);

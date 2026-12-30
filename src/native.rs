@@ -36,7 +36,6 @@
 //!   thread. Registries belong to one `AppView` (and the views made from
 //!   the same [`crate::AppOptions`]): no globals.
 //! - **Web views** and **videos** use the Ability’s native overlay in each window.
-//!   This target has no native overlay for those views.
 //!
 //! [`MountItem::Component`]: nsh_core::MountItem::Component
 
@@ -290,6 +289,8 @@ impl Components {
 /// The native controls of one surface.
 #[derive(Default)]
 pub(crate) struct NativeState {
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu_worker: RefCell<Weak<crate::gpu::Worker>>,
     /// The components the app can use.
     components: RefCell<Components>,
     /// The controls, by node.
@@ -323,6 +324,7 @@ impl NativeState {
 
 /// What a native view holds.
 enum Host {
+    Mobile(Rc<media::MediaItem>),
     Video(Rc<media::MediaItem>),
     Web(Rc<media::MediaItem>),
     Component(Rc<ComponentItem>),
@@ -331,6 +333,7 @@ enum Host {
 impl Host {
     fn item(&self) -> Rc<dyn Hosted> {
         match self {
+            Host::Mobile(m) => m.clone(),
             Host::Video(v) => v.clone(),
             Host::Web(w) => w.clone(),
             Host::Component(c) => c.clone(),
@@ -341,6 +344,7 @@ impl Host {
     /// held while the control runs.
     fn item_ref(&self) -> HostRef {
         match self {
+            Host::Mobile(m) => HostRef::Mobile(m.clone()),
             Host::Video(v) => HostRef::Video(v.clone()),
             Host::Web(w) => HostRef::Web(w.clone()),
             Host::Component(c) => HostRef::Component(c.clone()),
@@ -352,6 +356,7 @@ impl Drop for Host {
     fn drop(&mut self) {
         // A removal animation can outlive the native control.
         match self {
+            Host::Mobile(m) => m.close(),
             Host::Video(v) => v.close(),
             Host::Web(w) => w.close(),
             Host::Component(c) => c.close(),
@@ -361,6 +366,7 @@ impl Drop for Host {
 
 /// A host's item ([`Host::item_ref`]).
 enum HostRef {
+    Mobile(Rc<media::MediaItem>),
     Video(Rc<media::MediaItem>),
     Web(Rc<media::MediaItem>),
     Component(Rc<ComponentItem>),
@@ -421,6 +427,21 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
 
 /// `Component`.
 pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) {
+    use nsh_core::platform::{CONTEXT_MENU_COMPONENT, MENU_BUTTON_COMPONENT, TAB_BAR_COMPONENT};
+    if matches!(
+        name.as_ref(),
+        TAB_BAR_COMPONENT | MENU_BUTTON_COMPONENT | CONTEXT_MENU_COMPONENT
+    ) {
+        let item = media::MediaItem::new(surface, view.id());
+        item.set_mobile(name, &[]);
+        let host = Host::Mobile(item);
+        if let Some(old) = surface.native.hosts.borrow_mut().remove(&view.id()) {
+            view.remove_native(&old.item());
+        }
+        fill(view, &host.item());
+        surface.native.hosts.borrow_mut().insert(view.id(), host);
+        return;
+    }
     let factory = surface.native.components.borrow().factory(name);
     let Some(factory) = factory else { return };
     let mut control = None;
@@ -445,6 +466,16 @@ pub(crate) fn component_props(
     view: &NshView,
     props: &[(Arc<str>, Option<JsonValue>)],
 ) {
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = &view.state().gpu {
+        gpu.props(props);
+        view.changed();
+        return;
+    }
+    if let Some(Host::Mobile(mobile)) = surface.native.hosts.borrow().get(&view.id()) {
+        mobile.set_mobile("", props);
+        return;
+    }
     let Some(item) = component_item(surface, view.id()) else {
         return;
     };
@@ -529,7 +560,7 @@ pub(crate) fn prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &mut App)
                     focused.push((id, focus));
                 }
             }
-            HostRef::Web(item) | HostRef::Video(item) => {
+            HostRef::Mobile(item) | HostRef::Web(item) | HostRef::Video(item) => {
                 let effective = if occluded_by_dialog { None } else { geometry };
                 item.prepaint(surface, effective, window);
             }
@@ -571,6 +602,13 @@ pub(crate) fn component_count(surface: &Surface) -> usize {
 
 /// True when the component in node `id` takes the keyboard (a Tab stop).
 pub(crate) fn focusable(surface: &Surface, id: NodeId) -> bool {
+    #[cfg(feature = "gpu")]
+    if surface
+        .view(id)
+        .is_some_and(|view| view.state().gpu.is_some())
+    {
+        return true;
+    }
     component_item(surface, id).is_some_and(|item| {
         item.component
             .try_borrow()
@@ -690,6 +728,13 @@ fn empty(b: &Bounds<Pixels>) -> bool {
 /// Whether view `id` holds a made component (its animated props wait until
 /// it does).
 pub(crate) fn has_component(surface: &Surface, id: NodeId) -> bool {
+    #[cfg(feature = "gpu")]
+    if surface
+        .view(id)
+        .is_some_and(|view| view.state().gpu.is_some())
+    {
+        return true;
+    }
     component_item(surface, id).is_some_and(|item| item.component.borrow().is_some())
 }
 
@@ -701,6 +746,14 @@ pub(crate) fn component_animated(
     moved: Vec<(NodeId, Arc<str>, nsh_core::animation::AnimatedPropValue)>,
 ) {
     for (id, name, value) in moved {
+        #[cfg(feature = "gpu")]
+        if let Some(view) = surface.view(id)
+            && let Some(gpu) = &view.state().gpu
+        {
+            gpu.animated(name, value);
+            view.changed();
+            continue;
+        }
         let Some(item) = component_item(surface, id) else {
             continue;
         };

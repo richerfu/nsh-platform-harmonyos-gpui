@@ -76,3 +76,23 @@ pub(crate) fn font_scale(scale: f64) -> f32 {
         1.0
     }
 }
+
+/// Clip a window-local cutout or hinge to an embedded surface.
+pub(crate) fn region(
+    [x, y, w, h]: [f32; 4],
+    [left, top, width, height]: [f32; 4],
+) -> Option<[f32; 4]> {
+    let x0 = x.max(left);
+    let y0 = y.max(top);
+    let x1 = (x + w).min(left + width);
+    let y1 = (y + h).min(top + height);
+    (x1 > x0 && y1 > y0).then_some([x0 - x, y0 - y, x1 - x0, y1 - y0])
+}
+
+#[test]
+fn clip_reserved_region_to_embedded_surface() {
+    let view = [12., 30., 180., 240.];
+    assert_eq!(region(view, [0., 0., 64., 36.]), Some([0., 0., 52., 6.]));
+    assert_eq!(region(view, [91., 0., 6., 800.]), Some([79., 0., 6., 240.]));
+    assert_eq!(region(view, [192., 0., 32., 32.]), None);
+}

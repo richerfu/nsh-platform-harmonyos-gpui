@@ -24,11 +24,18 @@ pub(crate) struct Host {
     picks: Mutex<FxHashMap<u32, oneshot::Sender<Vec<crate::services::picker_core::PickedHandle>>>>,
     windows: Mutex<Vec<i64>>,
     pub(crate) web: bool,
+    pub(crate) capabilities: crate::services::session::Capabilities,
     #[cfg(feature = "speech")]
     pub(crate) speech: bool,
 }
 
 static CURRENT: Mutex<Option<Arc<Host>>> = Mutex::new(None);
+static FULLSCREEN: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn exit_fullscreen_video() -> bool {
+    let id = FULLSCREEN.swap(0, Ordering::AcqRel);
+    id != 0 && send(json!({"kind":"exit-video","target":id}))
+}
+
 static NEXT: AtomicU32 = AtomicU32::new(1);
 static LAST_ENV_UPDATE: Mutex<Option<Value>> = Mutex::new(None);
 static LAST_WINDOW_METRICS: LazyLock<Mutex<FxHashMap<i64, Value>>> =
@@ -69,7 +76,6 @@ pub(crate) fn host() -> Option<Arc<Host>> {
 }
 
 impl Host {
-    #[cfg(feature = "speech")]
     pub(crate) fn session_id(&self) -> u32 {
         self.session
     }
@@ -89,6 +95,7 @@ pub(crate) fn gpui_connect(
     dispatch: Function<'_, String, ()>,
     speech: bool,
     web: bool,
+    capabilities: Option<String>,
 ) -> napi_ohos::Result<u32> {
     let dispatch = dispatch
         .build_threadsafe_function::<String>()
@@ -102,17 +109,18 @@ pub(crate) fn gpui_connect(
         picks: Mutex::default(),
         windows: Mutex::new(vec![0]),
         web,
+        capabilities: crate::services::session::Capabilities::new(capabilities),
         #[cfg(feature = "speech")]
         speech,
     });
     let old = CURRENT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .replace(host);
+        .replace(host.clone());
     if let Some(old) = old {
-        crate::services::speech::on_session_closed(old.session);
+        crate::services::session::closed(old.session);
     }
-    crate::services::speech::on_session_created(speech);
+    crate::services::session::created(&host, speech);
     crate::rt::invoke(crate::system::refresh_bridge_capabilities);
     Ok(session)
 }
@@ -122,8 +130,10 @@ pub(crate) fn gpui_disconnect(session: u32) {
     let mut slot = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|h| h.session == session) {
         slot.take();
+        FULLSCREEN.store(0, Ordering::Release);
         drop(slot);
-        crate::services::speech::on_session_closed(session);
+        crate::services::session::closed(session);
+        crate::rt::invoke(crate::system::refresh_bridge_capabilities);
     }
 }
 
@@ -169,6 +179,14 @@ pub(crate) fn gpui_event(session: u32, target: u32, phase: String, payload: Stri
     let Ok(data) = serde_json::from_str::<Value>(&payload) else {
         return;
     };
+    if phase == "video-fullscreen" {
+        if data["active"] == true {
+            FULLSCREEN.store(target, Ordering::Release);
+        } else {
+            let _ = FULLSCREEN.compare_exchange(target, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        return;
+    }
     if phase == "dev-url" {
         #[cfg(feature = "dev")]
         if let Some(url) = data["url"].as_str().and_then(crate::hap::normalize_dev_url) {
@@ -419,5 +437,25 @@ pub async fn share(request: ShareRequest) -> Result<ShareOutcome, String> {
             .ok_or("Missing share result")?
             .to_owned(),
         target: result["text"].as_str().map(str::to_owned),
+    })
+}
+
+#[napi(object)]
+pub(crate) struct TabSvgIcon {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: napi_ohos::bindgen_prelude::Uint8Array,
+}
+
+#[napi]
+pub(crate) fn gpui_tab_icon(markup: String, max_px: u32) -> Option<TabSvgIcon> {
+    if markup.is_empty() || markup.len() > 256 * 1024 {
+        return None;
+    }
+    let raster = nsh_core::svg::rasterize(markup.as_bytes(), max_px.clamp(1, 256)).ok()?;
+    Some(TabSvgIcon {
+        width: raster.width,
+        height: raster.height,
+        pixels: raster.pixels.into(),
     })
 }

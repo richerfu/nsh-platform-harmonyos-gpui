@@ -1125,6 +1125,7 @@ fn initial_environment() -> Environment {
         },
         idiom,
         file_requests: true,
+        clipboard_write_result: crate::bridge::host().is_some(),
         audio: true,
         notifications: true,
         app_settings: idiom != Idiom::Desktop,

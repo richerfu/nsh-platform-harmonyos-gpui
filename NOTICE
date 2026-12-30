@@ -27,3 +27,8 @@ https://github.com/ohos-rs/gpui-ohos (e175e52de691d6aa59c88191decb8405a752755e).
 Copyright (c) 2025-present richerfu
 
 These sources are used under the Apache License, Version 2.0.
+
+Runner patches, HarmonyOS module metadata, Stage generation, providers,
+additional services and mobile controls are adapted from
+https://github.com/huacnlee/nsh-platform-harmonyos
+(96240b40cc4368a97fcc28ae7dd2c99ab4f63c18), modified for the GPUI host.

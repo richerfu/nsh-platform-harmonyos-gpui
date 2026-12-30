@@ -1,6 +1,6 @@
 import { common } from "@kit.AbilityKit";
 import type { ShareDriver, SystemReply, SystemRequest } from "../core/NshRuntimeTypes";
-import { getPlatformProviders } from "../providers/PlatformProviders";
+import { getPlatformProviders, type NshShareAnchor } from "../providers/PlatformProviders";
 
 export class NativeShare implements ShareDriver {
   private readonly pending: Map<number, () => void> = new Map();
@@ -10,6 +10,7 @@ export class NativeShare implements ShareDriver {
     key: number,
     request: SystemRequest,
     live: () => boolean,
+    anchor?: NshShareAnchor,
   ): Promise<SystemReply> {
     try {
       const result = await getPlatformProviders().share.show(
@@ -19,9 +20,16 @@ export class NativeShare implements ShareDriver {
           text: request.text,
           uri: request.uri,
           title: request.title,
+          anchor,
         },
         live,
         (cancel: () => void): void => {
+          if (!live()) {
+            try {
+              cancel();
+            } catch {}
+            return;
+          }
           this.pending.set(key, cancel);
         },
       );
@@ -38,14 +46,20 @@ export class NativeShare implements ShareDriver {
   cancel(key: number): void {
     const fn = this.pending.get(key);
     this.pending.delete(key);
-    fn?.();
+    if (fn !== undefined) {
+      try {
+        fn();
+      } catch {}
+    }
   }
 
   close(): void {
     const active = Array.from(this.pending.values());
     this.pending.clear();
     for (const cancel of active) {
-      cancel();
+      try {
+        cancel();
+      } catch {}
     }
   }
 }

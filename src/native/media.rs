@@ -202,7 +202,7 @@ pub(super) struct MediaItem {
     pending: RefCell<Vec<PendingMsg>>,
     dispatched_evals: RefCell<Vec<(u32, EvalGuard)>>,
     web: RefCell<Option<WebProps>>,
-    video: RefCell<Option<Value>>,
+    control: RefCell<Option<Value>>,
     generation: Cell<u32>,
     evals: Rc<Evaluations>,
     replies: RefCell<FxHashMap<u32, JsDone>>,
@@ -237,7 +237,7 @@ impl MediaItem {
             pending: RefCell::default(),
             dispatched_evals: RefCell::default(),
             web: RefCell::default(),
-            video: RefCell::default(),
+            control: RefCell::default(),
             generation: Cell::default(),
             evals,
             replies: RefCell::default(),
@@ -287,7 +287,7 @@ impl MediaItem {
         self.cancel_all_schemes();
         self.evals.navigated();
         self.drain_replies();
-        if self.web.borrow().is_some() || self.video.borrow().is_some() {
+        if self.web.borrow().is_some() || self.control.borrow().is_some() {
             self.needs_replay.set(true);
         }
         if let Some(surface) = self.emitter.surface.upgrade() {
@@ -368,13 +368,30 @@ impl MediaItem {
                 self.slot_attached.set(false);
                 self.set_web_inner(surface, &props, true);
             } else {
-                let video_msg = self.video.borrow().clone();
-                if let Some(msg) = video_msg {
+                let control_msg = self.control.borrow().clone();
+                if let Some(msg) = control_msg {
                     self.slot_attached.set(false);
                     self.send(msg);
                 }
             }
         }
+    }
+
+    // Recreate the current props after a window move or UIContext replacement.
+    pub(super) fn set_mobile(&self, name: &str, props: &[(std::sync::Arc<str>, Option<Value>)]) {
+        let mut saved = self.control.borrow_mut();
+        let msg = saved.get_or_insert_with(|| json!({"kind":"mobile","mobile":name,"changes":[]}));
+        let changes = msg["changes"].as_array_mut().unwrap();
+        let mut delta = Vec::with_capacity(props.len());
+        for (key, value) in props {
+            changes.retain(|item| item["name"] != key.as_ref());
+            let item = json!({"name":key.as_ref(),"value":value,"removed":value.is_none()});
+            if value.is_some() {
+                changes.push(item.clone());
+            }
+            delta.push(item);
+        }
+        self.send(json!({"kind":"mobile","mobile":msg["mobile"],"changes":delta}));
     }
 
     pub(super) fn set_video(&self, surface: &Surface, p: &VideoProps, base: Option<&AssetBase>) {
@@ -419,7 +436,7 @@ impl MediaItem {
                 "interval": p.progress_interval_ms
             }
         });
-        *self.video.borrow_mut() = Some(msg.clone());
+        *self.control.borrow_mut() = Some(msg.clone());
         self.send(msg);
     }
 
@@ -817,6 +834,27 @@ impl MediaItem {
         };
         let e = &self.emitter;
         match phase {
+            "mobile-size" => {
+                let width = data["width"].as_f64().unwrap_or_default() as f32;
+                let height = data["height"].as_f64().unwrap_or_default() as f32;
+                if (0.0..=16384.0).contains(&width)
+                    && (0.0..=16384.0).contains(&height)
+                    && let Some(surface) = e.surface.upgrade()
+                {
+                    surface.control(|control| {
+                        control.set_component_size(
+                            e.id,
+                            nsh_core::Size::new(Points(width), Points(height)),
+                        )
+                    });
+                }
+            }
+            "mobile-event" => {
+                e.emit(EventKind::NativeEvent, || EventPayload::Native {
+                    name: text("name").into(),
+                    data: data["data"].clone(),
+                });
+            }
             "layout-ack" => {
                 let ack_gen = data["generation"].as_u64().unwrap_or(0) as u32;
                 if ack_gen != 0 && ack_gen != self.layout_gen.get() {

@@ -1,8 +1,15 @@
+pub(crate) mod camera;
 pub(crate) mod executor;
+pub(crate) mod location;
 pub(crate) mod menu_wire;
 pub(crate) mod net;
 pub(crate) mod network_monitor;
 pub(crate) mod network_monitor_core;
+pub(crate) mod photos;
 pub(crate) mod picker_core;
+pub(crate) mod push;
+pub(crate) mod session;
+pub(crate) mod share;
 pub(crate) mod speech;
+pub(crate) mod system;
 pub(crate) mod tray_icon;
