@@ -2,6 +2,7 @@
 
 use crate::cli::{
     Options, Runtime, checked,
+    project::Signing,
     sdk::{self, DevEco},
     sign,
 };
@@ -39,10 +40,16 @@ pub(crate) fn hap(
     tools: &DevEco,
     out: &Path,
     id: &str,
-    signed: bool,
+    signed: Signing,
     opts: &Options,
     release: bool,
 ) -> Result<PathBuf> {
+    if signed == Signing::ConfigFile && tools.supports_sign_config_file() == Some(false) {
+        bail!(
+            "The selected hvigor cannot read {}. Set DEVECO_STUDIO_HOME to DevEco Studio 26.0.1 or newer (hvigor-ohos-plugin 6.26.22+).",
+            out.join(".sign/sign-config.json5").display()
+        );
+    }
     if let sdk::Hvigor::Script { .. } = tools.hvigor
         && let Some(base) = sdk::BaseSdk::find()
     {
@@ -86,7 +93,16 @@ pub(crate) fn hap(
     )?;
     let outputs = out.join("entry/build/default/outputs/default");
     let signed_path = outputs.join("entry-default-signed.hap");
-    if signed {
+    if signed == Signing::ConfigFile
+        && !signed_path.is_file()
+        && outputs.join("entry-default-unsigned.hap").is_file()
+    {
+        bail!(
+            "hvigor produced only an unsigned HAP. Check {} and the selected DevEco signing toolchain.",
+            out.join(".sign/sign-config.json5").display()
+        );
+    }
+    if signed != Signing::Unsigned {
         ensure!(
             signed_path.is_file(),
             "No signed HAP in {}",
@@ -304,6 +320,39 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::parse_reverse_forwards_for_remote;
+
+    #[test]
+    fn external_signing_with_incompatible_hvigor_fails_before_install() -> anyhow::Result<()> {
+        use super::{DevEco, Options, Signing, hap, sdk};
+        use clap::Parser;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("hvigor");
+        let plugin = dir.join("hvigor-ohos-plugin");
+        std::fs::create_dir_all(&plugin)?;
+        std::fs::write(plugin.join("package.json"), "{}")?;
+        let tools = DevEco {
+            hvigor: sdk::Hvigor::Wrapper(dir.join("bin/hvigorw")),
+            ohpm: None,
+            sdk: None,
+            node: None,
+            java_home: None,
+        };
+        let opts = Options::try_parse_from(["cli", "package", "--debug"])?;
+        let error = hap(
+            &tools,
+            tmp.path(),
+            "com.example.app",
+            Signing::ConfigFile,
+            &opts,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(".sign/sign-config.json5"));
+        assert!(error.contains("DEVECO_STUDIO_HOME"));
+        assert!(error.contains("26.0.1"));
+        Ok(())
+    }
 
     #[test]
     fn parse_reverse_forwards_matches_only_reverse_rules_for_remote() {

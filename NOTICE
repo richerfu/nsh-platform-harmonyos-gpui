@@ -32,3 +32,7 @@ Runner patches, HarmonyOS module metadata, Stage generation, providers,
 additional services and mobile controls are adapted from
 https://github.com/huacnlee/nsh-platform-harmonyos
 (96240b40cc4368a97fcc28ae7dd2c99ab4f63c18), modified for the GPUI host.
+
+Support for external DevEco signing configuration is adapted from
+https://github.com/huacnlee/nsh-platform-harmonyos
+(e7ad224e19ea4f0634aeddb439940a2f73f7d9ad).

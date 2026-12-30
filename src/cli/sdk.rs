@@ -526,6 +526,25 @@ impl DevEco {
         }
     }
 
+    /// Whether the active `hvigor-ohos-plugin` supports `.sign/sign-config.json5`
+    /// (DevEco Studio 26.0.1+ / `hvigor-ohos-plugin 6.26.22+`), or `None` when
+    /// the plugin layout cannot be inspected.
+    pub(crate) fn supports_sign_config_file(&self) -> Option<bool> {
+        let plugin_dir = match &self.hvigor {
+            Hvigor::Wrapper(hvigorw) => hvigorw
+                .parent()
+                .and_then(Path::parent)
+                .map(|d| d.join("hvigor-ohos-plugin"))
+                .filter(|p| p.join("package.json").is_file()),
+            Hvigor::Script { modules, .. } => {
+                Some(join_all(modules, ["@ohos", "hvigor-ohos-plugin"]))
+                    .filter(|p| p.join("package.json").is_file())
+            }
+        };
+        plugin_dir
+            .map(|dir| join_all(&dir, ["res", "schemas", "ohos-sign-config-schema.json"]).is_file())
+    }
+
     /// `hdc`, which installs and starts the HAP on a device.
     pub(crate) fn hdc(&self) -> Option<PathBuf> {
         hdc(self.sdk.as_deref())
@@ -727,5 +746,73 @@ mod tests {
             None => unsafe { env::remove_var("JAVA_HOME") },
         }
         fs::remove_dir_all(&jbr).unwrap();
+    }
+    #[test]
+    fn detects_hvigor_sign_config_file_support() {
+        let root = env::temp_dir().join(format!("nsh-hm-hvigor-sign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Wrapper layout (`<hvigor>/bin/hvigorw` beside `<hvigor>/hvigor-ohos-plugin`).
+        let wrapper_bin = join_all(&root, ["wrapper", "tools", "hvigor", "bin"]);
+        fs::create_dir_all(&wrapper_bin).unwrap();
+        let wrapper_deveco = DevEco {
+            hvigor: Hvigor::Wrapper(wrapper_bin.join("hvigorw")),
+            ohpm: None,
+            sdk: None,
+            node: None,
+            java_home: None,
+        };
+        assert_eq!(wrapper_deveco.supports_sign_config_file(), None);
+
+        let wrapper_plugin = join_all(&root, ["wrapper", "tools", "hvigor", "hvigor-ohos-plugin"]);
+        fs::create_dir_all(&wrapper_plugin).unwrap();
+        fs::write(
+            wrapper_plugin.join("package.json"),
+            r#"{"version":"6.26.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(wrapper_deveco.supports_sign_config_file(), Some(false));
+
+        let wrapper_schema = join_all(
+            &wrapper_plugin,
+            ["res", "schemas", "ohos-sign-config-schema.json"],
+        );
+        fs::create_dir_all(wrapper_schema.parent().unwrap()).unwrap();
+        fs::write(&wrapper_schema, "{}").unwrap();
+        assert_eq!(wrapper_deveco.supports_sign_config_file(), Some(true));
+
+        // Script layout (`<modules>/@ohos/hvigor-ohos-plugin`).
+        let modules = join_all(&root, ["npm", "node_modules"]);
+        fs::create_dir_all(&modules).unwrap();
+        let script_deveco = DevEco {
+            hvigor: Hvigor::Script {
+                js: join_all(&modules, ["@ohos", "hvigor", "bin", "hvigor.js"]),
+                modules: modules.clone(),
+            },
+            ohpm: None,
+            sdk: None,
+            node: None,
+            java_home: None,
+        };
+        assert_eq!(script_deveco.supports_sign_config_file(), None);
+
+        let script_plugin = join_all(&modules, ["@ohos", "hvigor-ohos-plugin"]);
+        fs::create_dir_all(&script_plugin).unwrap();
+        fs::write(
+            script_plugin.join("package.json"),
+            r#"{"version":"6.26.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(script_deveco.supports_sign_config_file(), Some(false));
+
+        let script_schema = join_all(
+            &script_plugin,
+            ["res", "schemas", "ohos-sign-config-schema.json"],
+        );
+        fs::create_dir_all(script_schema.parent().unwrap()).unwrap();
+        fs::write(&script_schema, "{}").unwrap();
+        assert_eq!(script_deveco.supports_sign_config_file(), Some(true));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
