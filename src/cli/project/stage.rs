@@ -873,11 +873,10 @@ pub(super) fn validate(h: &HarmonyMeta, runtime: Runtime) -> Result<()> {
 
 pub(super) fn stage(
     out: &Path,
-    config: &Config,
+    h: &HarmonyMeta,
     module: &mut Value,
     system_quit: bool,
 ) -> Result<()> {
-    let h = &config.harmonyos;
     let main = out.join("entry/src/main");
     let previous = read_managed_manifest(out);
     let mut localized = h.localized_strings.clone();
@@ -927,15 +926,8 @@ pub(super) fn stage(
     if !h.extension_abilities.is_empty() {
         module["extensionAbilities"] = json!(h.extension_abilities);
     }
-    let mut slots = h.providers.clone();
-    if !config.push {
-        slots.push = None;
-    }
-    if !config.speech {
-        slots.speech = None;
-    }
     let stage = main.join("ets/entryabilitystage/EntryAbilityStage.ets");
-    if let Some(contents) = render_entry_ability_stage(&slots, system_quit) {
+    if let Some(contents) = render_entry_ability_stage(&h.providers, system_quit) {
         module["srcEntry"] = json!("./ets/entryabilitystage/EntryAbilityStage.ets");
         save(&stage, contents)?;
     } else {
@@ -970,9 +962,11 @@ pub(super) fn stage(
     write_managed_manifest(out, &current)
 }
 
-/// Generate constructor injection only for apps that opt into the split
-/// Ability plugins. Public beta.12 HARs predate the provider constructors.
-pub(super) fn entry_ability(h: &HarmonyMeta, runtime: Runtime, push: bool) -> Result<String> {
+/// Resolve the split HARs together with their imports and constructor arguments.
+/// Only Files and Statusbar back built-in services. Account and Updater are opt-in.
+pub(super) fn entry_ability(h: &mut HarmonyMeta, runtime: Runtime, push: bool) -> Result<String> {
+    const BASE_VERSION: &str = "1.0.0-beta.13";
+    const HMS_VERSION: &str = "1.0.0-beta.12";
     let mut entry =
         include_str!("../../../template/entry/src/main/ets/entryability/EntryAbility.ets")
             .replace("FEATURE_PUSH", &push.to_string());
@@ -980,31 +974,30 @@ pub(super) fn entry_ability(h: &HarmonyMeta, runtime: Runtime, push: bool) -> Re
     let mut declarations = String::new();
     let (mut trash, mut tray) = ("undefined", "undefined");
     let mut plugins = String::new();
-    for (slot, name) in [
-        ("files", "Files"),
-        ("statusbar", "Statusbar"),
-        ("account", "Account"),
-        ("updater", "Updater"),
+    for (slot, name, default_hms) in [
+        ("files", "Files", h.providers.trash.is_none()),
+        ("statusbar", "Statusbar", h.providers.tray.is_none()),
+        ("account", "Account", false),
+        ("updater", "Updater", false),
     ] {
         let base = format!("@ohos-rs/ability-plugin-{slot}");
         let hms = format!("{base}-hms");
         let ident = format!("ability{name}");
         let custom = h.providers.get(slot);
-        let bundled = h.dependencies.contains_key(&hms);
         ensure!(
-            !bundled || runtime == Runtime::Harmonyos,
+            runtime == Runtime::Harmonyos || !h.dependencies.contains_key(&hms),
             "{hms} requires HarmonyOS"
-        );
-        if custom.is_none() && !bundled {
-            continue;
-        }
-        ensure!(
-            h.dependencies.contains_key(&base),
-            "Declare the provider-aware {base} HAR in harmonyos.dependencies"
         );
         if let Some(spec) = custom {
             imports.push_str(&format_provider_import(&ident, spec));
         } else {
+            if runtime == Runtime::Harmonyos && default_hms {
+                h.dependencies
+                    .entry(hms.clone())
+                    .or_insert_with(|| OhpmDep::Version(HMS_VERSION.into()));
+            } else if !h.dependencies.contains_key(&hms) {
+                continue;
+            }
             imports.push_str(&format!("import {{ Hms{name}Provider }} from \"{hms}\";\n"));
             declarations.push_str(&format!("const {ident} = new Hms{name}Provider();\n"));
         }
@@ -1012,6 +1005,9 @@ pub(super) fn entry_ability(h: &HarmonyMeta, runtime: Runtime, push: bool) -> Re
             entry = entry.replace("new FilesPlugin()", "new FilesPlugin(abilityFiles)");
             trash = "abilityFiles as NshTrashProvider";
         } else {
+            h.dependencies
+                .entry(base.clone())
+                .or_insert_with(|| OhpmDep::Version(BASE_VERSION.into()));
             imports.push_str(&format!("import {{ {name}Plugin }} from \"{base}\";\n"));
             plugins.push_str(&format!(
                 "    new LazyPlugin(() => new {name}Plugin({ident})),\n"

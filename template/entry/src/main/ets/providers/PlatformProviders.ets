@@ -1,8 +1,6 @@
 import { HmsPushProvider } from "./HmsPushProvider";
 import { HmsShareProvider } from "./HmsShareProvider";
 import { HmsSpeechProvider } from "./HmsSpeechProvider";
-import { HmsTrashProvider } from "./HmsTrashProvider";
-import { HmsTrayProvider } from "./HmsTrayProvider";
 import {
   NshPlatformProviders,
   NshPushForegroundPresentation,
@@ -81,9 +79,9 @@ export {
 
 const defaultProviders: ResolvedPlatformProviders = {
   share: new HmsShareProvider(),
-  trash: new HmsTrashProvider(),
+  trash: new UnsupportedTrashProvider(),
   speech: new HmsSpeechProvider(),
-  tray: new HmsTrayProvider(),
+  tray: new UnsupportedTrayProvider(),
   push: new HmsPushProvider(),
 };
 

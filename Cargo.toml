@@ -120,7 +120,7 @@ ohos-image-native-binding = { version = "0.1.0", default-features = false, featu
 nsh-extra = { version = "0.11", default-features = false, optional = true }
 napi-ohos = { version = "1.2", default-features = false, features = ["napi8", "serde-json", "tokio_rt"] }
 napi-derive-ohos = "1.2"
-openharmony-ability-plugin-window = { version = "1.0.0-beta.8", optional = true }
+openharmony-ability-plugin-window = { version = "1.0.0-beta.13", optional = true }
 raw-window-handle = "0.6"
 ohos-net-connection-binding = { version = "0.1.4", default-features = false }
 ohos-avplayer-binding = { version = "0.1.3", default-features = false, features = ["api-19"] }
