@@ -90,10 +90,11 @@ declarations, library and ArkTS host from the same build together.
 ## Supply your own platform services
 
 For a generated project, configure [ArkTS providers](../README.md#extra-services-and-arkts-providers)
-in `nsh.json`. To inject a Files, Statusbar, Account or Updater provider,
-select a base HAR with a provider constructor and supply its HMS companion
-or a custom exported instance. Files and Statusbar also supply defaults
-for trash and tray. Omit HMS companions for OpenHarmony.
+in `nsh.json`. HarmonyOS uses the Files and Statusbar HMS providers by default
+for trash and tray. Add the Account or Updater HMS package to enable those
+plugins. All four accept custom exported provider instances. The generator
+supplies matching base HARs unless you override them. Omit HMS companions
+for OpenHarmony.
 
 In a custom entry module, call
 `registerPlatformProviders(providers: NshPlatformProviders)` before

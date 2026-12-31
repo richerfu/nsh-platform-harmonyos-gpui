@@ -97,21 +97,21 @@ Rust 应用在 [`nsh.json`](examples/counter-rust/nsh.json) 中用 `rust` 指定
 
 CLI 从目标平台的 Cargo 依赖图读取 `nsh-extra` 的 `speech`、`location`、`camera`、`photos`、`share` 和 `push` 特性。
 在应用的 `nsh.json` 或 crate 的 `package.metadata.nsh.harmonyos` 中声明需要的权限和 HAR。
-权限支持简写、`when` 和多语言 `reason`。下面的配置在 `nsh.json` 中使用本地文件插件和 HMS 实现。
+权限支持简写、`when` 和多语言 `reason`。以下配置在 `nsh.json` 中启用可选的账号和更新 HMS 实现。
 
 ```json
 {
   "harmonyos": {
     "dependencies": {
-      "@ohos-rs/ability-plugin-files": "file:./plugins/files",
-      "@ohos-rs/ability-plugin-files-hms": "file:./plugins/files-hms"
+      "@ohos-rs/ability-plugin-account-hms": "1.0.0-beta.12",
+      "@ohos-rs/ability-plugin-updater-hms": "1.0.0-beta.12"
     }
   }
 }
 ```
 
-- `files`、`statusbar`、`account`、`updater` 支持上游的构造函数注入。需提供支持 Provider 构造参数的基础 HAR。默认模板兼容 beta.12。
-- 使用自定义实现时保留基础 HAR，在 `dependencies` 中声明实现包，在 `harmonyos.providers` 中指定实例，例如 `{"files":"@demo/providers#files"}`。省略 `#导出名` 时读取默认导出。`files` 和 `statusbar` 的实例也供 NSH 回收站和托盘使用。OpenHarmony 工程请移除 `-hms` 伴生包。
+- 生成器使用 `1.0.0-beta.13` 的 ArkTS Ability 和基础插件。HarmonyOS 默认接入独立的 Files 和 Statusbar HMS 包（`1.0.0-beta.12`），为回收站和托盘提供能力。OpenHarmony 不引入这些包，显式声明 HMS 伴生包会报错。
+- 自定义 `files`、`statusbar`、`account` 或 `updater` 时，在 `dependencies` 中声明实现包，在 `harmonyos.providers` 中指定导出的实例，例如 `{"files":"@demo/providers#files"}`。省略 `#导出名` 时读取默认导出。生成器会自动补齐基础 HAR，保留显式指定的版本或本地路径，并跳过该项的默认 HMS 注入。`files` 和 `statusbar` 的实例也供 NSH 回收站和托盘使用。
 - `harmonyos.provider` 可指定一整组 NSH 服务。`harmonyos.providers` 中的 `share`、`trash`、`speech`、`tray`、`push` 可分别覆盖服务。接口见 [PlatformProviderTypes.ets](template/entry/src/main/ets/providers/PlatformProviderTypes.ets)。
 - 本地 HAR 目录中的 `workspace:*` 会按入口模块依赖解析。生成器在工程副本上处理依赖，保留原始目录。NSH 0.11.0 可能提示 `harmonyos` 是未知字段，平台 CLI 会单独读取此配置。
 

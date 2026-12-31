@@ -112,21 +112,21 @@ imports. The CLI can sign an OpenHarmony HAP with the SDK's debug keys when the 
 The CLI reads the `speech`, `location`, `camera`, `photos`, `share` and `push` features of `nsh-extra`
 from the target's Cargo graph. Declare the required permissions and HARs in `nsh.json` or your
 crate's `package.metadata.nsh.harmonyos`. Permissions accept short names, `when` and localized
-`reason` values. This `nsh.json` fragment uses a local Files plugin and its HMS companion.
+`reason` values. The example below enables the optional Account and Updater HMS providers.
 
 ```json
 {
   "harmonyos": {
     "dependencies": {
-      "@ohos-rs/ability-plugin-files": "file:./plugins/files",
-      "@ohos-rs/ability-plugin-files-hms": "file:./plugins/files-hms"
+      "@ohos-rs/ability-plugin-account-hms": "1.0.0-beta.12",
+      "@ohos-rs/ability-plugin-updater-hms": "1.0.0-beta.12"
     }
   }
 }
 ```
 
-- `files`, `statusbar`, `account` and `updater` support constructor injection. Supply a base HAR that accepts a provider. The default template remains compatible with beta.12.
-- For a custom implementation, keep the base HAR, declare the implementation in `dependencies` and select an exported instance in `harmonyos.providers`, for example `{"files":"@demo/providers#files"}`. Omit `#name` for the default export. Files and Statusbar instances also serve NSH trash and tray. Remove the `-hms` companions on OpenHarmony.
+- The generator uses ArkTS Ability and base plugins `1.0.0-beta.13`. HarmonyOS adds the separate Files and Statusbar HMS packages (`1.0.0-beta.12`) by default for trash and tray. OpenHarmony omits those packages and rejects explicit HMS companions.
+- To supply a custom `files`, `statusbar`, `account` or `updater` provider, declare its package in `dependencies` and select the exported instance in `harmonyos.providers`, for example `{"files":"@demo/providers#files"}`. Omit `#name` for the default export. The generator adds the base HAR automatically, honors explicit versions and local paths, and skips automatic HMS injection for that slot. Files and Statusbar instances also serve NSH trash and tray.
 - `harmonyos.provider` selects a group of NSH services. Override individual `share`, `trash`, `speech`, `tray` and `push` slots in `harmonyos.providers`. See [PlatformProviderTypes.ets](template/entry/src/main/ets/providers/PlatformProviderTypes.ets).
 - Local HAR directories can reference sibling packages with `workspace:*`. The generator resolves these against the entry dependencies in the staged copy. NSH 0.11.0 may warn about the `harmonyos` key. The platform CLI reads it separately.
 

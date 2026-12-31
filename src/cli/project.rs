@@ -1501,22 +1501,9 @@ fn providers(
         }};
     }
     provider!("Share", h.providers.share.is_none());
-    provider!(
-        "Trash",
-        h.providers.trash.is_none()
-            && h.providers.get("files").is_none()
-            && !h
-                .dependencies
-                .contains_key("@ohos-rs/ability-plugin-files-hms")
-    );
-    provider!(
-        "Tray",
-        h.providers.tray.is_none()
-            && h.providers.get("statusbar").is_none()
-            && !h
-                .dependencies
-                .contains_key("@ohos-rs/ability-plugin-statusbar-hms")
-    );
+    // Remove the former bundled implementations when regenerating older projects.
+    clear_generated(&directory.join("HmsTrashProvider.ets"))?;
+    clear_generated(&directory.join("HmsTrayProvider.ets"))?;
     provider!("Speech", speech && h.providers.speech.is_none());
     provider!("Push", push && h.providers.push.is_none());
     save(&directory.join("PlatformProviders.ets"), source)
@@ -1539,7 +1526,20 @@ pub(crate) fn generate(
         "Choose an empty output directory. {} contains another project",
         out.display()
     );
-    stage::validate(&config.harmonyos, opts.runtime_os)?;
+    let mut harmonyos = config.harmonyos.clone();
+    let entry_push = config.push
+        && !harmonyos
+            .abilities
+            .iter()
+            .any(|a| stage::ability_declares_action(a, "action.ohos.push.listener"));
+    let entry = stage::entry_ability(&mut harmonyos, opts.runtime_os, entry_push)?;
+    stage::validate(&harmonyos, opts.runtime_os)?;
+    if !config.push {
+        harmonyos.providers.push = None;
+    }
+    if !config.speech {
+        harmonyos.providers.speech = None;
+    }
     let staged_icon = stage_app_icon(config.icon.as_ref())?;
     let staged_launch =
         stage_launch_screen(config.launch_screen.as_ref(), config.appearance.as_deref())?;
@@ -1597,13 +1597,6 @@ pub(crate) fn generate(
         &out.join("entry/src/main/ets/core/ExtraServices.ets"),
         extras,
     )?;
-    let entry_push = config.push
-        && !config
-            .harmonyos
-            .abilities
-            .iter()
-            .any(|a| stage::ability_declares_action(a, "action.ohos.push.listener"));
-    let entry = stage::entry_ability(&config.harmonyos, opts.runtime_os, entry_push)?;
     save(
         &out.join("entry/src/main/ets/entryability/EntryAbility.ets"),
         entry,
@@ -1678,7 +1671,7 @@ pub(crate) fn generate(
             .unwrap()
             .push(json!({"name":quit_permission}));
     }
-    stage::stage(out, config, &mut module["module"], quit)?;
+    stage::stage(out, &harmonyos, &mut module["module"], quit)?;
     if permissions != json!([]) {
         module["module"]["requestPermissions"] = permissions;
     }
@@ -1920,16 +1913,15 @@ mod tests {
 
     #[test]
     fn ability_plugin_constructors_share_the_nsh_provider_instances() -> Result<()> {
-        let h = HarmonyMeta::from_app_json(
+        let mut h = HarmonyMeta::from_app_json(
             Path::new("."),
             &json!({"harmonyos":{
-                "dependencies":{"@ohos-rs/ability-plugin-files":"1.0.0-beta.13","@demo/files":"1.0.0",
-                                "@ohos-rs/ability-plugin-statusbar":"1.0.0-beta.13",
+                "dependencies":{"@demo/files":"1.0.0",
                                 "@ohos-rs/ability-plugin-statusbar-hms":"1.0.0-beta.12"},
                 "providers":{"files":"@demo/files#CustomFiles"}
             }}),
         )?;
-        let entry = stage::entry_ability(&h, Runtime::Harmonyos, false)?;
+        let entry = stage::entry_ability(&mut h, Runtime::Harmonyos, false)?;
         for line in [
             "CustomFiles as abilityFiles",
             "new FilesPlugin(abilityFiles)",
@@ -1939,7 +1931,59 @@ mod tests {
         ] {
             assert!(entry.contains(line), "{line}");
         }
-        assert!(stage::entry_ability(&h, Runtime::Openharmony, false).is_err());
+        assert!(!entry.contains("HmsFilesProvider"));
+        assert!(
+            !h.dependencies
+                .contains_key("@ohos-rs/ability-plugin-files-hms")
+        );
+        assert!(
+            h.dependencies
+                .contains_key("@ohos-rs/ability-plugin-statusbar")
+        );
+        assert!(stage::entry_ability(&mut h, Runtime::Openharmony, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn optional_ability_plugins_keep_explicit_hars_and_support_custom_openharmony_providers()
+    -> Result<()> {
+        use module_meta::OhpmDep;
+        let tmp = tempfile::tempdir()?;
+        for file in ["account.har", "updater.har"] {
+            save(&tmp.path().join(file), "har")?;
+        }
+        let mut h = HarmonyMeta::from_app_json(
+            tmp.path(),
+            &json!({"harmonyos":{
+                "dependencies":{
+                    "@ohos-rs/ability-plugin-account-hms":"file:account.har",
+                    "@ohos-rs/ability-plugin-updater":"file:updater.har",
+                    "@demo/providers":"1.0.0"
+                },
+                "providers":{"updater":"@demo/providers#updater"}
+            }}),
+        )?;
+        let mut oh = h.clone();
+        oh.dependencies
+            .remove("@ohos-rs/ability-plugin-account-hms");
+        let entry = stage::entry_ability(&mut oh, Runtime::Openharmony, false)?;
+        assert!(entry.contains("new UpdaterPlugin(abilityUpdater)"));
+        assert!(!entry.contains("AccountPlugin") && !entry.contains("-hms"));
+        assert!(oh.dependencies.keys().all(|pkg| !pkg.ends_with("-hms")));
+        let entry = stage::entry_ability(&mut h, Runtime::Harmonyos, false)?;
+        assert!(entry.contains("new HmsAccountProvider()"));
+        assert!(entry.contains("new AccountPlugin(abilityAccount)"));
+        assert!(!entry.contains("HmsUpdaterProvider"));
+        assert_eq!(
+            h.dependencies["@ohos-rs/ability-plugin-account"],
+            OhpmDep::Version("1.0.0-beta.13".into())
+        );
+        for name in ["account-hms", "updater"] {
+            assert!(matches!(
+                h.dependencies[&format!("@ohos-rs/ability-plugin-{name}")],
+                OhpmDep::LocalPath(_)
+            ));
+        }
         Ok(())
     }
 
@@ -2021,6 +2065,17 @@ mod tests {
         assert!(host.contains(r#"from "libnsh_platform_harmonyos_gpui.so""#));
         assert!(host.contains("native.gpuiConnect("));
         assert!(ets.join("features/NativeWebViews.ets").exists());
+        let deps = &read(&out.join("entry/oh-package.json5"))["dependencies"];
+        let ability = ets.join("entryability/EntryAbility.ets");
+        let entry = fs::read_to_string(&ability)?;
+        for (slot, name) in [("files", "Files"), ("statusbar", "Statusbar")] {
+            let pkg = format!("@ohos-rs/ability-plugin-{slot}");
+            assert_eq!(deps[&pkg], "1.0.0-beta.13");
+            assert_eq!(deps[format!("{pkg}-hms")], "1.0.0-beta.12");
+            assert!(entry.contains(&format!("new Hms{name}Provider()")));
+            assert!(entry.contains(&format!("new {name}Plugin(ability{name})")));
+        }
+        assert!(!entry.contains("AccountPlugin") && !entry.contains("UpdaterPlugin"));
         assert!(ets.join("providers/HmsShareProvider.ets").exists());
         assert!(!ets.join("providers/HmsSpeechProvider.ets").exists());
         assert!(raw.join("assets/fonts/a.ttf").is_file());
@@ -2049,7 +2104,21 @@ mod tests {
         assert!(raw.join("lazy.js").is_file());
         assert!(!raw.join("lazy.js.map").exists());
 
-        assert!(render(&["cli", "dev"], Some(8817))?);
+        for old in ["HmsTrashProvider.ets", "HmsTrayProvider.ets"] {
+            save(&ets.join("providers").join(old), "old")?;
+        }
+        assert!(render(
+            &["cli", "dev", "--runtime-os", "openharmony"],
+            Some(8817)
+        )?);
+        let entry = fs::read_to_string(&ability)?;
+        assert!(entry.contains("new FilesPlugin()"));
+        assert!(!entry.contains("-hms") && !entry.contains("Hms"));
+        assert!(!ets.join("providers/HmsTrashProvider.ets").exists());
+        assert!(!ets.join("providers/HmsTrayProvider.ets").exists());
+        for file in ["entry/oh-package.json5", "entry/build-profile.json5"] {
+            assert!(!fs::read_to_string(out.join(file))?.contains("-hms"));
+        }
         assert_eq!(
             read(&raw.join("nsh-launch.json"))["devUrl"],
             "ws://127.0.0.1:8817/ws"
